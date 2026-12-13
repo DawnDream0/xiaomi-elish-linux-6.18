@@ -43,7 +43,9 @@ qt_launcher_relpath() {
     esac
 }
 
-# 中望 CAD 与 CAJViewer 基于 Qt5 xcb 运行，XWAYLAND0 物理尺寸为 0mm，需显式开启高分屏自动缩放。
+# 中望 CAD 与 CAJViewer 基于 Qt5 xcb 运行：
+# - ZWCAD 自带 PassThrough，固定 2.5x 可避免冷启动早于 Xft.dpi 写入导致的 1x 竞态；
+# - CAJViewer 内部会叠加 Xft.dpi，需使用 QT_AUTO_SCREEN_SCALE_FACTOR=1 并短暂等待 Xft.dpi 就绪。
 apply_qt_hidpi_bind() {
     name=$1
     target=$2
@@ -57,8 +59,13 @@ apply_qt_hidpi_bind() {
     IFS= read -r shebang < "$launcher" || return 0
     {
         printf '%s\n' "$shebang"
-        printf '%s\n' 'export QT_AUTO_SCREEN_SCALE_FACTOR=0'
-        printf '%s\n' 'export QT_SCALE_FACTOR=2.5'
+        if [ "$name" = "zwcad2025" ]; then
+            printf '%s\n' 'export QT_AUTO_SCREEN_SCALE_FACTOR=0'
+            printf '%s\n' 'export QT_SCALE_FACTOR=2.5'
+        else
+            printf '%s\n' 'export QT_AUTO_SCREEN_SCALE_FACTOR=1'
+            printf '%s\n' 'for _i in 1 2 3 4 5 6 7 8 9 10; do xrdb -query 2>/dev/null | grep -q Xft.dpi && break; sleep 0.2; done'
+        fi
         tail -n +2 "$launcher"
     } > "$wrapper"
     chmod 0755 "$wrapper"
