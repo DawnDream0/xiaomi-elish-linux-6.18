@@ -10,6 +10,7 @@ import android.system.Os;
 import android.util.Log;
 
 import java.lang.reflect.Method;
+import java.util.function.Consumer;
 
 /**
  * MIUI "miui.face.FaceService" 与 "receiver.FaceService" Binder 协议常量、回调封装与 Settings.Secure 同步工具。
@@ -133,155 +134,75 @@ final class FaceProtocol {
         return false;
     }
 
-    static void sendPreInit(IBinder receiver, int status) {
+    // 小米回调使用同步 Binder。载荷按事务分别写入，共用接口令牌和 Parcel 生命周期。
+    private static void send(IBinder receiver, int code, Consumer<Parcel> payload) {
         if (receiver == null) return;
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
             data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
-            data.writeInt(status);
-            receiver.transact(RECEIVER_ON_PRE_INIT, data, reply, 0);
+            payload.accept(data);
+            receiver.transact(code, data, reply, 0);
             reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendPreInit failed: " + t.getMessage());
+        } catch (android.os.RemoteException | RuntimeException e) {
+            Log.w(TAG, "Face callback " + code + " failed", e);
         } finally {
             data.recycle();
             reply.recycle();
         }
+    }
+
+    static void sendPreInit(IBinder receiver, int status) {
+        send(receiver, RECEIVER_ON_PRE_INIT, data -> data.writeInt(status));
     }
 
     static void sendEnrollResult(IBinder receiver, int faceId, int groupId, int remaining) {
-        if (receiver == null) return;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
+        send(receiver, RECEIVER_ON_ENROLL_RESULT, data -> {
             data.writeLong(0L);
             data.writeInt(faceId);
             data.writeInt(groupId);
             data.writeInt(remaining);
-            receiver.transact(RECEIVER_ON_ENROLL_RESULT, data, reply, 0);
-            reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendEnrollResult failed: " + t.getMessage());
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        });
     }
 
     static void sendAcquired(IBinder receiver, int acquiredInfo, int vendorCode) {
-        if (receiver == null) return;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
+        send(receiver, RECEIVER_ON_ACQUIRED, data -> {
             data.writeLong(0L);
             data.writeInt(acquiredInfo);
             data.writeInt(vendorCode);
-            receiver.transact(RECEIVER_ON_ACQUIRED, data, reply, 0);
-            reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendAcquired(" + acquiredInfo + ") failed: " + t.getMessage());
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        });
     }
 
     static void sendAuthSucceeded(IBinder receiver, Parcelable face, int userId) {
-        if (receiver == null) return;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
+        send(receiver, RECEIVER_ON_AUTH_SUCCEEDED, data -> {
             data.writeLong(0L);
-            if (face != null) {
-                data.writeInt(1);
-                face.writeToParcel(data, 0);
-            } else {
-                data.writeInt(0);
-            }
+            data.writeTypedObject(face, 0);
             data.writeInt(userId);
-            receiver.transact(RECEIVER_ON_AUTH_SUCCEEDED, data, reply, 0);
-            reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendAuthSucceeded failed: " + t.getMessage());
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        });
     }
 
     static void sendAuthFailed(IBinder receiver) {
-        if (receiver == null) return;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
-            data.writeLong(0L);
-            receiver.transact(RECEIVER_ON_AUTH_FAILED, data, reply, 0);
-            reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendAuthFailed failed: " + t.getMessage());
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        send(receiver, RECEIVER_ON_AUTH_FAILED, data -> data.writeLong(0L));
     }
 
     static void sendError(IBinder receiver, int error, int vendorCode) {
-        if (receiver == null) return;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
+        send(receiver, RECEIVER_ON_ERROR, data -> {
             data.writeLong(0L);
             data.writeInt(error);
             data.writeInt(vendorCode);
-            receiver.transact(RECEIVER_ON_ERROR, data, reply, 0);
-            reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendError(" + error + ") failed: " + t.getMessage());
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        });
     }
 
     static void sendRemoved(IBinder receiver, int faceId, int groupId, int remaining) {
-        if (receiver == null) return;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
+        send(receiver, RECEIVER_ON_REMOVED, data -> {
             data.writeLong(0L);
             data.writeInt(faceId);
             data.writeInt(groupId);
             data.writeInt(remaining);
-            receiver.transact(RECEIVER_ON_REMOVED, data, reply, 0);
-            reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendRemoved failed: " + t.getMessage());
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        });
     }
 
     static void sendLockoutReset(IBinder receiver) {
-        if (receiver == null) return;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(RECEIVER_DESCRIPTOR);
-            data.writeInt(0);
-            receiver.transact(RECEIVER_ON_LOCKOUT_RESET, data, reply, 0);
-            reply.readException();
-        } catch (Throwable ignored) {
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        send(receiver, RECEIVER_ON_LOCKOUT_RESET, data -> data.writeInt(0));
     }
 }

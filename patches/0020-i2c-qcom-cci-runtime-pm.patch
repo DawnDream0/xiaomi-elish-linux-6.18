@@ -1,0 +1,36 @@
+Subject: [PATCH] i2c: qcom-cci: drop custom suspend/resume and rely on runtime PM helpers
+
+Upstream: https://github.com/torvalds/linux/commit/b08c9857aa1f5f3a81d375d6d4bb1d8b92f22ebc
+Fixes: e517526195de ("i2c: Add Qualcomm CCI I2C driver")
+
+相机未打开时，两个 CCI 控制器已经运行时挂起。系统恢复或取消挂起时，
+按运行时电源状态配对恢复，避免在 CAMSS 电源域关闭时重启 camnoc_axi。
+
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -496,24 +496,8 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
+ 	return 0;
+ }
+ 
+-static int __maybe_unused cci_suspend(struct device *dev)
+-{
+-	if (!pm_runtime_suspended(dev))
+-		return cci_suspend_runtime(dev);
+-
+-	return 0;
+-}
+-
+-static int __maybe_unused cci_resume(struct device *dev)
+-{
+-	cci_resume_runtime(dev);
+-	pm_request_autosuspend(dev);
+-
+-	return 0;
+-}
+-
+ static const struct dev_pm_ops qcom_cci_pm = {
+-	SET_SYSTEM_SLEEP_PM_OPS(cci_suspend, cci_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(cci_suspend_runtime, cci_resume_runtime, NULL)
+ };
+ 

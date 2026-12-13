@@ -1,0 +1,41 @@
+Subject: [PATCH] wifi: ath11k: balance suspend IRQs and release TX status once
+
+Upstream: https://github.com/torvalds/linux/commit/e56c9d429ba004d5416b03091fd7656187cdcaf1
+Upstream: https://github.com/torvalds/linux/commit/8b7a26b6681922a38cd5a7829ace61f8e54df9b7
+
+0018 已在 ath11k_core_reconfigure_on_crash() 回收队列前关闭中断。
+保留这一个入口，删除挂起和重置路径中的重复调用，与重建后的启用配对。
+初始化失败后恢复流程会再次清理 TX 队列，释放时同时清除所属指针。
+
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -1254,9 +1254,6 @@ int ath11k_core_suspend_late(struct ath11k_base *ab)
+ 	if (ab->actual_pm_policy == ATH11K_PM_WOW)
+ 		return 0;
+ 
+-	ath11k_hif_irq_disable(ab);
+-	ath11k_hif_ce_irq_disable(ab);
+-
+ 	ath11k_hif_power_down(ab, true);
+ 
+ 	return 0;
+@@ -2564,9 +2561,6 @@ static void ath11k_core_reset(struct work_struct *work)
+ 	time_left = wait_for_completion_timeout(&ab->recovery_start,
+ 						ATH11K_RECOVER_START_TIMEOUT_HZ);
+ 
+-	ath11k_hif_irq_disable(ab);
+-	ath11k_hif_ce_irq_disable(ab);
+-
+ 	ath11k_hif_power_down(ab, false);
+ 	ath11k_hif_power_up(ab);
+ 
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -1042,6 +1042,7 @@ void ath11k_dp_free(struct ath11k_base *ab)
+ 		idr_destroy(&dp->tx_ring[i].txbuf_idr);
+ 		spin_unlock_bh(&dp->tx_ring[i].tx_idr_lock);
+ 		kfree(dp->tx_ring[i].tx_status);
++		dp->tx_ring[i].tx_status = NULL;
+ 	}
+ 
+ 	/* Deinit any SOC level resource */

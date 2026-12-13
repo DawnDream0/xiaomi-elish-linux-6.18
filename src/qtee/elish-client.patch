@@ -1,0 +1,120 @@
+Subject: [PATCH] tee: qcomtee: support elish IClientEnv legacy registration
+
+根据高通 SecureMSM 内核客户端的协议协商规则，只有新接口不受支持时才使用
+registerLegacy。保持通用 TEE 的对象引用与释放规则，未引入原始 SMC 接口。
+参考 sec-kernel.lnx.14.17.r2-rel (e89df50dc23c754b22759aefe6c22dafc13f130b)
+smcinvoke/compat/smcinvoke_kernel.c 和 include/linux/IClientEnv.h。
+仅用于独立构建的 elish 验证模块。
+
+--- a/drivers/tee/qcomtee/qcomtee_msg.h
++++ b/drivers/tee/qcomtee/qcomtee_msg.h
+@@ -87,5 +87,6 @@
+ /* Subset of operations supported by QTEE root object. */
+ 
+-#define QCOMTEE_ROOT_OP_REG_WITH_CREDENTIALS	5
++#define QCOMTEE_ROOT_OP_REG_LEGACY		1
++#define QCOMTEE_ROOT_OP_REG_WITH_CREDENTIALS	5
+ #define QCOMTEE_ROOT_OP_NOTIFY_DOMAIN_CHANGE	4
+ #define QCOMTEE_ROOT_OP_ADCI_ACCEPT		8
+--- a/drivers/tee/qcomtee/core.c
++++ b/drivers/tee/qcomtee/core.c
+@@ -7,5 +7,8 @@
+ 
+ #include <linux/firmware/qcom/qcom_scm.h>
+-#include <linux/init.h>
++#include <linux/cred.h>
++#include <linux/init.h>
++#include <linux/of.h>
++#include <linux/unaligned.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+@@ -880,15 +883,32 @@
+ qcomtee_object_get_client_env(struct qcomtee_object_invoke_ctx *oic)
+ {
+-	struct qcomtee_arg u[3] = { 0 };
+-	int ret, result;
+-
+-	u[0].o = NULL_QCOMTEE_OBJECT;
+-	u[0].type = QCOMTEE_ARG_TYPE_IO;
+-	u[1].type = QCOMTEE_ARG_TYPE_OO;
+-	ret = qcomtee_object_do_invoke(oic, ROOT_QCOMTEE_OBJECT,
+-				       QCOMTEE_ROOT_OP_REG_WITH_CREDENTIALS, u,
+-				       &result);
+-	if (ret || result)
+-		return NULL_QCOMTEE_OBJECT;
++	struct qcomtee_arg u[3] = { 0 };
++	/* 旧版 IClientEnv 使用 CBOR 表示调用者 UID 和客户端名。
++	 * 仅报告当前调用者和本驱动，不借用 Android 服务的身份。
++	 */
++	u8 identity[] = { 0xa2, 1, 0x1a, 0, 0, 0, 0, 3, 0x68,
++			  'q', 'c', 'o', 'm', 't', 'e', 'e', 0 };
++	int ret, result;
++
++	u[0].o = NULL_QCOMTEE_OBJECT;
++	u[0].type = QCOMTEE_ARG_TYPE_IO;
++	u[1].type = QCOMTEE_ARG_TYPE_OO;
++	ret = qcomtee_object_do_invoke(oic, ROOT_QCOMTEE_OBJECT,
++				       QCOMTEE_ROOT_OP_REG_WITH_CREDENTIALS, u,
++				       &result);
++	/* 只处理高通定义的“不支持此请求”，不能把授权失败当作版本差异。 */
++	if (!ret && result == QCOMTEE_MSG_ERROR_INVALID &&
++	    of_machine_is_compatible("xiaomi,elish")) {
++		put_unaligned_be32(from_kuid(&init_user_ns, current_uid()), identity + 3);
++		u[0].type = QCOMTEE_ARG_TYPE_IB;
++		u[0].b.addr = identity;
++		u[0].b.size = sizeof(identity);
++		ret = qcomtee_object_do_invoke(oic, ROOT_QCOMTEE_OBJECT,
++					       QCOMTEE_ROOT_OP_REG_LEGACY, u, &result);
++		pr_info("legacy client registration: transport=%d status=%d\n",
++			ret, ret ? -1 : result);
++	}
++	if (ret || result)
++		return NULL_QCOMTEE_OBJECT;
+ 
+ 	return u[1].o;
+--- a/drivers/tee/qcomtee/call.c
++++ b/drivers/tee/qcomtee/call.c
+@@ -362,5 +362,7 @@
+ {
+ 	/* Some privileged operations recognized by QTEE. */
+-	if (op == QCOMTEE_ROOT_OP_NOTIFY_DOMAIN_CHANGE ||
++	/* 旧版注册数据只在内核中构造，不允许用户态提交自报的身份。 */
++	if (op == QCOMTEE_ROOT_OP_REG_LEGACY ||
++	    op == QCOMTEE_ROOT_OP_NOTIFY_DOMAIN_CHANGE ||
+ 	    op == QCOMTEE_ROOT_OP_ADCI_ACCEPT ||
+ 	    op == QCOMTEE_ROOT_OP_ADCI_SHUTDOWN)
+@@ -662,6 +664,8 @@
+ 	service = qcomtee_object_get_service(oic, client_env,
+ 					     QCOMTEE_FEATURE_VER_UID);
+-	if (service == NULL_QCOMTEE_OBJECT)
+-		goto out_failed;
++	if (service == NULL_QCOMTEE_OBJECT) {
++		pr_err("QTEE feature version service unavailable\n");
++		goto out_failed;
++	}
+ 
+ 	/* IB: Feature to query. */
+@@ -675,6 +679,7 @@
+ 	u[1].type = QCOMTEE_ARG_TYPE_OB;
+ 
+-	qcomtee_object_do_invoke(oic, service, QCOMTEE_FEATURE_VER_OP_GET, u,
+-				 &result);
++	if (qcomtee_object_do_invoke(oic, service, QCOMTEE_FEATURE_VER_OP_GET,
++				      u, &result) || result)
++		pr_err("QTEE feature query failed\n");
+ 
+ out_failed:
+@@ -759,8 +764,9 @@
+ 				      &qcomtee->qtee_version);
+ 
+-	pr_info("QTEE version %u.%u.%u\n",
+-		QTEE_VERSION_GET_MAJOR(qcomtee->qtee_version),
+-		QTEE_VERSION_GET_MINOR(qcomtee->qtee_version),
+-		QTEE_VERSION_GET_PATCH(qcomtee->qtee_version));
++	if (qcomtee->qtee_version)
++		pr_info("QTEE version %u.%u.%u\n",
++			QTEE_VERSION_GET_MAJOR(qcomtee->qtee_version),
++			QTEE_VERSION_GET_MINOR(qcomtee->qtee_version),
++			QTEE_VERSION_GET_PATCH(qcomtee->qtee_version));
+ 
+ 	return 0;

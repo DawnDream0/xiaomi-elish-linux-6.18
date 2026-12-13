@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* K81A 原厂 kona_snd 的 HPHL、GND 检测极性均为 0。
+ * 6.18 在 WCD9380 上用常闭属性表达，默认常开会把空载误判为 LINE。
+ */
+&wcd938x {
+	qcom,hphl-jack-type-normally-closed;
+	qcom,ground-jack-type-normally-closed;
+};

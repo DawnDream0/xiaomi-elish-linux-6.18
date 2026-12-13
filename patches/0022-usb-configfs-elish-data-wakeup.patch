@@ -1,0 +1,62 @@
+Subject: [PATCH] usb: configfs: tie elish suspend blocking to the configured data link
+
+系统挂起会断开当前 DWC3 数据链路。复用 android0 的配置事件，在主机
+选定配置后保持数据传输，复位、解绑或拔线时释放，不让纯充电阻止待机。
+
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -1828,6 +1828,8 @@ err_comp_cleanup:
+ 	return ret;
+ }
+ 
++static void android_usb_notify_state(int state);
++
+ static void configfs_composite_unbind(struct usb_gadget *gadget)
+ {
+ 	struct usb_composite_dev	*cdev;
+@@ -1840,6 +1842,7 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
+ 	gi = container_of(cdev, struct gadget_info, cdev);
+ 	spin_lock_irqsave(&gi->spinlock, flags);
+ 	gi->unbind = 1;
++	android_usb_notify_state(0);
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
+ 
+ 	kfree(otg_desc[0]);
+@@ -1855,8 +1858,6 @@
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
+ }
+ 
+-static void android_usb_notify_state(int state);
+-
+ static int configfs_composite_setup(struct usb_gadget *gadget,
+ 		const struct usb_ctrlrequest *ctrl)
+ {
+@@ -1928,6 +1929,7 @@ static void configfs_composite_reset(struct usb_gadget *gadget)
+ 	}
+ 
+ 	composite_reset(gadget);
++	android_usb_notify_state(1);
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
+ }
+ 
+@@ -2118,6 +2120,11 @@ static void android_usb_uevent_work_fn(struct work_struct *work)
+ 	(void)work;
+ 	if (!android_usb_dev)
+ 		return;
++	/* 仅已配置的 USB 数据连接需要保持系统运行。 */
++	if (st == 2)
++		pm_stay_awake(android_usb_dev);
++	else
++		pm_relax(android_usb_dev);
+ 	envp[0] = (st == 2) ? "USB_STATE=CONFIGURED" :
+ 		  (st == 1) ? "USB_STATE=CONNECTED" :
+ 			      "USB_STATE=DISCONNECTED";
+@@ -2233,6 +2240,8 @@ static int __init gadget_cfs_init(void)
+ 			android_usb_groups, "android0");
+ 		if (IS_ERR(android_usb_dev))
+ 			android_usb_dev = NULL;
++		else if (devm_device_init_wakeup(android_usb_dev))
++			dev_err(android_usb_dev, "USB wakeup registration failed\n");
+ 	} else {
+ 		android_usb_class = NULL;
+ 	}

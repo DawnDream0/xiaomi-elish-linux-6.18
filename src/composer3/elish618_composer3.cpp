@@ -20,7 +20,11 @@ public:
     }
 
     ~ElishComposerClient() override {
-        vsync_running_ = false;
+        {
+            std::lock_guard<std::mutex> lk(vsync_mtx_);
+            vsync_running_ = false;
+        }
+        vsync_cv_.notify_one();
         if (vsync_thread_.joinable()) vsync_thread_.join();
     }
 
@@ -224,19 +228,35 @@ public:
     }
     ndk::ScopedAStatus setPowerMode(int64_t display, comp3::PowerMode mode) override {
         if (display != kPrimaryDisplayId) return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
-        if (mode == comp3::PowerMode::ON) {
-            g_drm.set_power(true);
-            return ndk::ScopedAStatus::ok();
+        const bool on = mode == comp3::PowerMode::ON;
+        if (!on && mode != comp3::PowerMode::OFF && mode != comp3::PowerMode::DOZE &&
+            mode != comp3::PowerMode::DOZE_SUSPEND) {
+            return err_status(comp3::IComposerClient::EX_UNSUPPORTED);
         }
-        if (mode == comp3::PowerMode::OFF || mode == comp3::PowerMode::DOZE || mode == comp3::PowerMode::DOZE_SUSPEND) {
-            g_drm.set_power(false);
-            return ndk::ScopedAStatus::ok();
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            if (!g_drm.set_power(on))
+                return err_status(comp3::IComposerClient::EX_NO_RESOURCES);
+            // 唤醒必须使用重新提交的锁屏画面，禁止复用息屏前的应用画面点亮背光。
+            if (!on) {
+                last_ct_slot_ = -1;
+                last_ct_fence_.set(-1);
+            }
         }
-        return err_status(comp3::IComposerClient::EX_UNSUPPORTED);
+        {
+            std::lock_guard<std::mutex> lk(vsync_mtx_);
+            refresh_requested_ = on && !g_drm.modeset_done;
+        }
+        vsync_cv_.notify_one();
+        return ndk::ScopedAStatus::ok();
     }
     ndk::ScopedAStatus setVsyncEnabled(int64_t display, bool enabled) override {
         if (display != kPrimaryDisplayId) return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
-        vsync_enabled_.store(enabled);
+        {
+            std::lock_guard<std::mutex> lk(vsync_mtx_);
+            vsync_enabled_.store(enabled);
+        }
+        vsync_cv_.notify_one();
         return ndk::ScopedAStatus::ok();
     }
     ndk::ScopedAStatus setIdleTimerEnabled(int64_t, int32_t) override { return err_status(comp3::IComposerClient::EX_UNSUPPORTED); }
@@ -281,13 +301,21 @@ public:
             if (cmd.brightness.has_value()) {
                 g_drm.set_brightness(cmd.brightness->brightness);
             }
-            if (cmd.clientTarget.has_value()) {
+            if (cmd.clientTarget.has_value() && g_drm.powered_on) {
                 const auto& ct = *cmd.clientTarget;
                 std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
-                if (ct.buffer.handle.has_value()) g_drm.import_slot_unlocked(ct.buffer.slot, *ct.buffer.handle);
+                last_ct_slot_ = -1;
+                const int fence = ct.buffer.fence.get();
+                last_ct_fence_.set(fence >= 0 ? dup(fence) : -1);
+                if ((fence >= 0 && last_ct_fence_.get() < 0) ||
+                    (ct.buffer.handle.has_value() &&
+                     !g_drm.import_slot_unlocked(ct.buffer.slot, *ct.buffer.handle))) {
+                    last_ct_fence_.set(-1);
+                    comp3::CommandError err { (int32_t)idx, comp3::IComposerClient::EX_NO_RESOURCES };
+                    results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::error>(err));
+                    continue;
+                }
                 last_ct_slot_ = ct.buffer.slot;
-                if (last_ct_fence_ >= 0) close(last_ct_fence_);
-                last_ct_fence_ = (ct.buffer.fence.get() >= 0) ? dup(ct.buffer.fence.get()) : -1;
             }
             if (cmd.validateDisplay || cmd.presentOrValidateDisplay) {
                 comp3::ChangedCompositionTypes changed {};
@@ -299,18 +327,9 @@ public:
                 }
                 if (cmd.presentOrValidateDisplay && changed.layers.empty() &&
                     cmd.clientTarget.has_value() && last_ct_slot_ >= 0) {
-                    int out_fence = -1;
-                    {
-                        std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
-                        out_fence = g_drm.present_slot_unlocked(last_ct_slot_, last_ct_fence_);
-                    }
-                    if (last_ct_fence_ >= 0) { close(last_ct_fence_); last_ct_fence_ = -1; }
                     comp3::PresentOrValidate pov { kPrimaryDisplayId, comp3::PresentOrValidate::Result::Presented };
                     results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::presentOrValidateResult>(pov));
-                    comp3::PresentFence pf {};
-                    pf.display = kPrimaryDisplayId;
-                    pf.fence.set(out_fence);
-                    results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::presentFence>(std::move(pf)));
+                    present(results);
                     continue;
                 }
                 if (cmd.presentOrValidateDisplay) {
@@ -321,27 +340,54 @@ public:
                     results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::changedCompositionTypes>(std::move(changed)));
                 }
             }
-            if (cmd.presentDisplay) {
-                int out_fence = -1;
-                if (last_ct_slot_ >= 0) {
-                    std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
-                    out_fence = g_drm.present_slot_unlocked(last_ct_slot_, last_ct_fence_);
-                }
-                if (last_ct_fence_ >= 0) { close(last_ct_fence_); last_ct_fence_ = -1; }
-                comp3::PresentFence pf {};
-                pf.display = kPrimaryDisplayId;
-                pf.fence.set(out_fence);
-                results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::presentFence>(std::move(pf)));
-            }
+            if (cmd.presentDisplay) present(results);
         }
         return ndk::ScopedAStatus::ok();
     }
 
 private:
+    void present(std::vector<comp3::CommandResultPayload>* results) {
+        comp3::PresentFence pf {};
+        pf.display = kPrimaryDisplayId;
+        pf.fence.set(present_client_target());
+        // 关屏或跳过启动黑帧时没有翻转事件，不能把 -1 写入非空的 AIDL 描述符。
+        if (pf.fence.get() >= 0)
+            results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::presentFence>(std::move(pf)));
+    }
+
+    int present_client_target() {
+        if (last_ct_slot_ < 0) return -1;
+        std::lock_guard<std::mutex> lk(g_drm.drm_mtx);
+        const int out = g_drm.present_slot_unlocked(last_ct_slot_, last_ct_fence_.get());
+        last_ct_fence_.set(-1);
+        // 超时后不能把仍由 GPU 写入的目标当作已完成的缓存帧再次提交。
+        if (out < 0 && g_drm.prop_crtc_out_fence) last_ct_slot_ = -1;
+        return out;
+    }
+
+    // 复用 VSync 线程等待首帧。超时从回调侧请求重绘，调用 Binder 前释放锁。
+    // 亮屏后只请求一次新画面。息屏和静止画面都没有定时器。
+    bool wait_for_vsync() {
+        std::unique_lock<std::mutex> lk(vsync_mtx_);
+        while (vsync_running_) {
+            vsync_cv_.wait(lk, [this] {
+                return !vsync_running_ || (g_drm.powered_on && (refresh_requested_ || vsync_enabled_));
+            });
+            if (!vsync_running_) return false;
+            if (!refresh_requested_) return true;
+            refresh_requested_ = false;
+            lk.unlock();
+            std::shared_ptr<comp3::IComposerCallback> cb;
+            { std::lock_guard<std::mutex> guard(cb_mtx_); cb = cb_; }
+            if (cb && g_drm.powered_on) cb->onRefresh(kPrimaryDisplayId);
+            lk.lock();
+        }
+        return false;
+    }
+
     void vsync_loop() {
         int64_t next_ts = monotonic_ns();
-        while (vsync_running_) {
-            g_drm.check_wake_backlight_timeout();
+        while (wait_for_vsync()) {
             int32_t period = g_drm.vsync_period_ns;
             if (period < 4000000 || period > 50000000) period = 8333333;
 
@@ -361,7 +407,7 @@ private:
                     next_ts = hw_ts;
                     std::shared_ptr<comp3::IComposerCallback> cb;
                     { std::lock_guard<std::mutex> lk(cb_mtx_); cb = cb_; }
-                    if (cb && vsync_enabled_.load()) cb->onVsync(kPrimaryDisplayId, hw_ts, period);
+                    if (cb && vsync_enabled_ && g_drm.powered_on) cb->onVsync(kPrimaryDisplayId, hw_ts, period);
                     continue;
                 }
             }
@@ -371,7 +417,7 @@ private:
             struct timespec ts { next_ts / 1000000000LL, next_ts % 1000000000LL };
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
             if (!vsync_running_) break;
-            if (vsync_enabled_.load()) {
+            if (vsync_enabled_ && g_drm.powered_on) {
                 std::shared_ptr<comp3::IComposerCallback> cb;
                 { std::lock_guard<std::mutex> lk(cb_mtx_); cb = cb_; }
                 if (cb) cb->onVsync(kPrimaryDisplayId, monotonic_ns(), period);
@@ -385,7 +431,10 @@ private:
     int64_t next_layer_id_ = 1;
     std::map<int64_t, comp3::Composition> layers_;
     int32_t last_ct_slot_ = -1;
-    int last_ct_fence_ = -1;
+    ndk::ScopedFileDescriptor last_ct_fence_;
+    std::mutex vsync_mtx_;
+    std::condition_variable vsync_cv_;
+    bool refresh_requested_ = false;
     std::atomic<bool> vsync_running_ { false };
     std::atomic<bool> vsync_enabled_ { false };
     std::thread vsync_thread_;

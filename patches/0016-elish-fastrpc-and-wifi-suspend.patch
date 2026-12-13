@@ -1,0 +1,51 @@
+Subject: [PATCH] elish: preserve FastRPC listeners and avoid QCA6390 WoW resume
+
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -37,6 +37,7 @@
+ #define FASTRPC_CTX_MAX (256)
+ #define FASTRPC_INIT_HANDLE	1
+ #define FASTRPC_DSP_UTILITIES_HANDLE	2
++#define FASTRPC_LISTENER_HANDLE	3
+ #define FASTRPC_CTXID_MASK (0xFF0)
+ #define INIT_FILELEN_MAX (2 * 1024 * 1024)
+ #define INIT_FILE_NAMELEN_MAX (128)
+@@ -1201,6 +1202,13 @@
+ 	if (kernel) {
+ 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
+ 			err = -ETIMEDOUT;
++	} else if (handle == FASTRPC_LISTENER_HANDLE) {
++		/* ADSP/SLPI 的监听请求已发给 DSP。允许冻结正在等待的线程，
++		 * 防止冻结用的伪信号触发 ioctl 重启、重复提交同一份回复。
++		 * 保留普通信号的中断语义和内核自身的请求超时。
++		 */
++		err = wait_for_completion_state(&ctx->work,
++						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+ 	} else {
+ 		err = wait_for_completion_interruptible(&ctx->work);
+ 	}
+--- a/drivers/net/wireless/ath/ath11k/wow.c
++++ b/drivers/net/wireless/ath/ath11k/wow.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/of.h>
+ 
+ #include "mac.h"
+ 
+@@ -677,6 +678,14 @@
+ 	struct ath11k *ar = hw->priv;
+ 	int ret;
+ 
++	/* elish 的 QCA6390 在 WoW 恢复时卡在 M3，随后进入 RDDM。
++	 * 在修改硬件前返回 cfg80211 约定的 1，交由 mac80211 断开连接，
++	 * 走正常的关机和重新初始化。普通息屏时仍可保持网络连接。
++	 */
++	if (ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
++	    of_machine_is_compatible("xiaomi,elish"))
++		return 1;
++
+ 	ret = ath11k_mac_wait_tx_complete(ar);
+ 	if (ret) {
+ 		ath11k_warn(ar->ab, "failed to wait tx complete: %d\n", ret);

@@ -14,24 +14,20 @@ import android.view.Surface;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * 人脸录入 (5 步环形动画) 与锁屏极速认证会话状态机（独立于 Binder 解包层）。
- */
+/** 录入、认证和取消都在同一个工作线程上处理。 */
 final class FaceSessionController implements FaceCameraPipeline.Callback {
     private static final int MODE_IDLE = 0;
     private static final int MODE_ENROLL = 1;
     private static final int MODE_AUTH = 2;
 
-    /* 多角度录入仅在完全非同一人 (<0.52) 时告警，允许自然微转头部采集多姿态样本 */
-    private static final float ENROLL_MIN_BEST_SIM = 0.52f;
-    private static final float AUTH_MATCH_THRESHOLD = 0.73f;
-    private static final float AUTH_FAST_MATCH_THRESHOLD = 0.79f;
+    // 录入始终对照第一帧，避免逐帧漂移。认证必须连续三帧命中同一个模板。
+    private static final float ENROLL_MIN_SIM = 0.50f;
+    private static final float AUTH_MATCH_THRESHOLD = 0.52f;
 
     private final DisplayManager mDisplayManager;
     private final FaceTemplateStore mStore;
     private final FaceBiometricEngine mEngine;
     private final FaceCameraPipeline mCamera;
-    private final HandlerThread mWorkerThread;
     private final Handler mWorkerHandler;
     private final List<IBinder> mLockoutCallbacks = new ArrayList<>();
 
@@ -60,10 +56,10 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
     FaceSessionController(Context appContext, FaceTemplateStore store) {
         mDisplayManager = appContext.getSystemService(DisplayManager.class);
         mStore = store;
-        mEngine = new FaceBiometricEngine();
-        mWorkerThread = new HandlerThread("elish_face_worker");
-        mWorkerThread.start();
-        mWorkerHandler = new Handler(mWorkerThread.getLooper());
+        mEngine = FaceBiometricEngine.load("/dev/elish618_ov/face");
+        HandlerThread worker = new HandlerThread("elish_face_worker");
+        worker.start();
+        mWorkerHandler = new Handler(worker.getLooper());
         mCamera = new FaceCameraPipeline(appContext, mWorkerHandler, this);
     }
 
@@ -101,7 +97,10 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
     void postRemove(final int faceId, final int groupId, final IBinder receiver) {
         mWorkerHandler.post(() -> {
             if (mSessionMode != MODE_IDLE) stopSession(true);
-            mStore.remove(faceId);
+            if (!mStore.remove(faceId)) {
+                FaceProtocol.sendError(receiver, FaceProtocol.FACE_ERROR_HW_UNAVAILABLE, 0);
+                return;
+            }
             mFailedAuthAttempts = 0;
             FaceProtocol.sendRemoved(receiver, faceId, groupId, 0);
         });
@@ -220,6 +219,8 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
     private void stopSession(boolean bumpSeq) {
         if (bumpSeq) mSessionSeq++;
         mSessionMode = MODE_IDLE;
+        mEnrollSamples.clear();
+        mPrevThumb16 = null;
         mActiveReceiver = null;
         mCamera.stop();
         if (mEnrollPreviewSurface != null) {
@@ -246,7 +247,7 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
     }
 
     @Override
-    public void onLumaFrame(int seq, byte[] lumaY, int width, int height) {
+    public void onCameraFrame(int seq, byte[] nv21, int width, int height) {
         if (seq != mSessionSeq || mSessionMode == MODE_IDLE) return;
         if (mWarmupFrames > 0) {
             mWarmupFrames--;
@@ -260,7 +261,7 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
             }
         }
 
-        FaceBiometricEngine.FrameResult fr = mEngine.analyze(lumaY, width, height, computeUprightCwDeg());
+        FaceBiometricEngine.FrameResult fr = mEngine.analyze(nv21, width, height, computeUprightCwDeg());
         if (!fr.ok) {
             emitThrottledHint(fr.hintCode);
             mAuthConsecutiveMatches = 0;
@@ -277,13 +278,7 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
             return;
         }
         if (!mEnrollSamples.isEmpty()) {
-            float bestSim = -1f;
-            for (float[] prev : mEnrollSamples) {
-                float s = FaceBiometricEngine.cosineSimilarity(prev, fr.descriptor);
-                if (s > bestSim) bestSim = s;
-            }
-            if (bestSim < ENROLL_MIN_BEST_SIM) {
-                Log.w(FaceProtocol.TAG, String.format("Enroll person swap rejected (bestSim=%.3f)", bestSim));
+            if (FaceBiometricEngine.cosineSimilarity(mEnrollSamples.get(0), fr.descriptor) < ENROLL_MIN_SIM) {
                 mEnrollSamples.clear();
                 mPrevThumb16 = null;
                 mWaitingForResumeCmd = true;
@@ -309,7 +304,11 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
         int newId = mStore.addEnrolledFace(mEnrollSamples);
         IBinder r = mActiveReceiver;
         int groupId = mActiveGroupId;
-        mEnrollPaused = true;
+        stopSession(true);
+        if (newId == 0) {
+            FaceProtocol.sendError(r, FaceProtocol.FACE_ERROR_HW_UNAVAILABLE, 0);
+            return;
+        }
         mFailedAuthAttempts = 0;
         Log.i(FaceProtocol.TAG, "Enrollment completed: faceId=" + newId);
         FaceProtocol.sendEnrollResult(r, newId, groupId, 0);
@@ -319,26 +318,24 @@ final class FaceSessionController implements FaceCameraPipeline.Callback {
         int[] bestIdOut = new int[1];
         float score = mStore.matchBest(fr.descriptor, bestIdOut);
         int bestId = bestIdOut[0];
-        Log.d(FaceProtocol.TAG, String.format("Auth score=%.3f faceId=%d conf=%.2f", score, bestId, fr.confidence));
 
         if (score >= AUTH_MATCH_THRESHOLD) {
             mAuthConsecutiveMatches = (mAuthMatchedFaceId == bestId) ? (mAuthConsecutiveMatches + 1) : 1;
             mAuthMatchedFaceId = bestId;
-            if (mAuthConsecutiveMatches >= 2 || (score >= AUTH_FAST_MATCH_THRESHOLD && fr.confidence >= 0.42f)) {
+            if (mAuthConsecutiveMatches >= 3) {
                 IBinder r = mActiveReceiver;
                 int uid = mActiveUserId;
                 Parcelable face = mStore.buildFaceParcelableForId(bestId);
                 mFailedAuthAttempts = 0;
-                Log.i(FaceProtocol.TAG, String.format("Auth SUCCEEDED: faceId=%d score=%.3f", bestId, score));
                 stopSession(true);
-                FaceProtocol.sendAuthSucceeded(r, face, uid);
+                if (face != null) FaceProtocol.sendAuthSucceeded(r, face, uid);
+                else FaceProtocol.sendAuthFailed(r);
             }
         } else {
             mAuthConsecutiveMatches = 0;
             if (++mAuthRejectedFrames >= 14) {
                 mFailedAuthAttempts++;
                 IBinder r = mActiveReceiver;
-                Log.w(FaceProtocol.TAG, "Auth FAILED bestScore=" + score);
                 stopSession(true);
                 FaceProtocol.sendAcquired(r, FaceProtocol.ACQUIRED_COMPARE_FAIL, 0);
                 FaceProtocol.sendAuthFailed(r);

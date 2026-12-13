@@ -1,4 +1,3 @@
-adbd
 feature_enabler_client
 vendor.qseecomd
 qseecom-service
@@ -47,7 +46,6 @@ wifidisplayhalservice
 wfdhdcphalservice
 wfdvndservice
 vendor.fps_hal
-vendor.usb-hal-1-2
 iorapd
 nativehang-dumpstate
 sensorscal-hal-1-0
@@ -63,6 +61,11 @@ dms-hal-2-0
 airoha.anld-1-0
 vendor.gnss-2-1
 vendor.bluetooth-1-0-qti
+# 旧充电策略在主线上每五秒崩溃重启，充电由内核 TCPM 和电荷泵驱动处理。
+vendor.hvdcp_opti
+vendor.qti-chg-policy-sh
+# 旧版关机日志监控依赖当前系统缺失的 poweroffm64 域，启动时会触发 SIGABRT。
+poweroffm64
 vendor.wifi_hal_legacy
 vendor.ipacm
 vendor.ipacm-diag

@@ -1,0 +1,10 @@
+# 软件人脸只接入小米锁屏，不发布 Android 强生物识别接口。
+on property:sys.boot_completed=1
+    start elish618_facesvc
+
+service elish618_facesvc /system/bin/sh /debug_ramdisk/elish618_facesvc.sh
+    class late_start
+    user system
+    group system camera graphics
+    seclabel u:r:magisk:s0
+    disabled

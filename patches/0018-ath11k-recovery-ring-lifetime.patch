@@ -1,0 +1,52 @@
+Subject: [PATCH] wifi: ath11k: retain bus-owned SRNG memory across recovery retries
+
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2303,6 +2303,9 @@
+ 	int ret;
+ 
+ 	mutex_lock(&ab->core_lock);
++	/* 与 6.18.y 一致，回收队列前先停数据和 CE 中断。 */
++	ath11k_hif_irq_disable(ab);
++	ath11k_hif_ce_irq_disable(ab);
+ 	ath11k_thermal_unregister(ab);
+ 	ath11k_dp_pdev_free(ab);
+ 	ath11k_spectral_deinit(ab);
+@@ -2318,16 +2321,13 @@
+ 
+ 	clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+ 
++	/* SRNG 映射由总线探测分配，下一轮恢复仍需复用。失败时保留
++	 * RECOVERY 标志，由总线移除路径统一释放 DMA 内存。
++	 */
+ 	ret = ath11k_core_qmi_firmware_ready(ab);
+-	if (ret)
+-		goto err_hal_srng_deinit;
+-
+-	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+-
+-	return 0;
+-
+-err_hal_srng_deinit:
+-	ath11k_hal_srng_deinit(ab);
++	if (!ret)
++		clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
++
+ 	return ret;
+ }
+ 
+--- a/drivers/net/wireless/ath/ath11k/ce.c
++++ b/drivers/net/wireless/ath/ath11k/ce.c
+@@ -470,6 +470,12 @@
+ 	nentries_mask = pipe->src_ring->nentries_mask;
+ 
+ 	srng = &ab->hal.srng_list[pipe->src_ring->hal_ring_id];
++
++	/* 固件可能在 CE 初始化之前就失败；上轮清空的环没有可读的指针。 */
++	if (!srng->initialized) {
++		spin_unlock_bh(&ab->ce.ce_lock);
++		return ERR_PTR(-ENODEV);
++	}
+ 
+ 	spin_lock_bh(&srng->lock);
+ 

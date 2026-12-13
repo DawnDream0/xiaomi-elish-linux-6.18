@@ -6,10 +6,15 @@ Copyright (c) 2026 Lw and upstream contributors
 Component Licensing Summary
 ===========================
 
-1. Kernel patches (`patches/0001-*.patch`, `patches/0003-*.patch` .. `patches/0007-*.patch`)
-   and out-of-tree Android ashmem compatibility module (`src/ashmem_elish/`):
+1. Kernel sources in `src/kernel/` (Linux 6.18.32 and Xiaomi elish-r-oss,
+   commit 52a2f180865f8368828985d6384130acd093fa93), kernel patches except 0002
+   and out-of-tree modules for Android ashmem (`src/ashmem_elish/`),
+   K81A dual GL56K251 reporting (`src/dual_fuel_gauge/`) and the Linux QTEE
+   driver with elish client registration (`src/qtee/`, protocol reference
+   Qualcomm SecureMSM e89df50dc23c754b22759aefe6c22dafc13f130b):
    Licensed under the GNU General Public License v2.0 only (`GPL-2.0-only`),
-   matching the upstream Linux kernel license.
+   matching the upstream Linux kernel license. Individual SPDX license
+   identifiers and copyright notices in upstream files remain applicable.
 
 2. Mesa 3D Freedreno / Turnip Vulkan patch (`patches/0002-mesa-turnip-elish618-gralloc-linear.patch`)
    and DRM/KMS userspace headers (`src/include/`):
@@ -25,8 +30,14 @@ Component Licensing Summary
    Licensed under the Apache License, Version 2.0 (`Apache-2.0`).
 
 5. Original userspace HAL bridges, shims, build tools, and packaging scripts
-   (`src/elish618_*`, `scripts/*`, `config/*`, `deploy/*`, `docs/*`):
+   (`src/graphics/`, `src/camera/`, `src/bluetooth/`, `src/keymint/`,
+    `scripts/*`, `config/*`, `deploy/*`, `docs/*`):
    Licensed under the GNU General Public License v2.0 (`GPL-2.0-only`).
+
+6. Optional software face unlock (`src/face/`):
+   The daily image includes OpenCV 4.12.0 for Android, YuNet 2023mar,
+   SFace 2021dec and the accompanying LLVM libc++ runtime. See
+   `docs/FACE-LICENSES.txt` for upstream notices and licenses.
 
 Note on Device Firmware & Partition Backups
 -------------------------------------------

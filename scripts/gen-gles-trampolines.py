@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从 src/gles2_exports.txt 生成 AArch64 GLESv2/v3 零开销转发跳板与符号表。"""
+"""从 src/graphics/gles2_exports.txt 生成 AArch64 GLESv2/v3 转发跳板与符号表。"""
 
 import pathlib
 import sys

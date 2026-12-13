@@ -1,19 +1,7 @@
 /*
- * elish618_audio_hal.c — 小米平板 5 Pro (elish) Linux 6.18.32 主线 ALSA Audio Primary HAL
- *
- * 职责与硬件拓扑：
- * 1. 对接原厂 32 位 /vendor/bin/hw/android.hardware.audio.service (Audio HAL 2.0, audio.primary.kona.so)，
- *    同时兼容 64 位加载器。
- * 2. 播放通路 (MultiMedia1 -> /dev/snd/pcmC0D0p -> TERTIARY_MI2S_RX sd-lines=<1>):
- *    驱动上下共 8 颗 Cirrus Logic CS35L41 功放 (TRH/TLH/TRL/TLL + BRH/BLH/BRL/BLL) 走纯硬件 ASP I2S
- *    模式，默认采用保守硬件模拟增益 (Analog PCM Volume = 6/20)，保护扬声器并避免破音。
- *    完整支持原厂 audio_policy_configuration.xml 请求的 PCM_24_BIT_PACKED / PCM_16_BIT /
- *    PCM_8_24_BIT / PCM_32_BIT / PCM_FLOAT 48kHz 立体声流。
- * 3. 录音通路 (TX_CODEC_DMA_TX_3 -> /dev/snd/pcmC0D1c <- LPASS TX-Macro <- SoundWire swr2 <- WCD938x AMIC1/AMIC5):
- *    支持 8kHz / 16kHz / 44.1kHz / 48kHz 单声道或立体声 PCM_16_BIT 采集；若底层声卡尚未就绪或采集超时，
- *    自动按真实时钟节拍回填静音帧，确保相机录像与录音应用绝不阻塞或崩溃。
+ * K81A 的 ALSA 主 HAL。扬声器和模拟耳机使用 MultiMedia1，
+ * 内置、背面或耳麦输入使用 MultiMedia2。A2DP 和 USB 由独立模块提供。
  */
-
 #include "audio_hal_internal.h"
 
 /* ---- Audio HW Device 方法 ---- */
@@ -57,8 +45,14 @@ static int adev_get_master_mute(audio_hw_device_t *dev, bool *mute) {
 }
 
 static int adev_set_mode(audio_hw_device_t *dev, audio_mode_t mode) {
-    ((elish_audio_device_t *)dev)->mode = mode;
-    return 0;
+    elish_audio_device_t *adev = (elish_audio_device_t *)dev;
+    pthread_mutex_lock(&adev->out_pcm_lock);
+    adev->mode = mode;
+    int status = 0;
+    if (adev->shared_out_fd >= 0 && adev->headphone)
+        status = configure_playback_route(true, mode);
+    pthread_mutex_unlock(&adev->out_pcm_lock);
+    return status;
 }
 
 static int adev_set_mic_mute(audio_hw_device_t *dev, bool state) {
@@ -99,6 +93,9 @@ static int adev_open_output_stream(audio_hw_device_t *dev, audio_io_handle_t han
     (void)handle; (void)flags; (void)address;
     if (!stream_out) return -EINVAL;
     *stream_out = NULL;
+
+    /* A2DP 音量由蓝牙设备处理，避免按蓝牙满增益把 PCM 送到平板扬声器。 */
+    if (devices & AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_MASK) return -ENODEV;
 
     /* 拒绝压缩直通流 (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD=0x10 或非 PCM 格式)，强制系统走软件解码到 48kHz PCM */
     if ((flags & 0x10U) != 0 || (config && (config->format & 0xff000000U) != 0)) {
@@ -149,9 +146,6 @@ static int adev_open_output_stream(audio_hw_device_t *dev, audio_io_handle_t han
     out->stream.get_next_write_timestamp = out_get_next_write_timestamp;
     out->stream.get_presentation_position = out_get_presentation_position;
 
-    /* 提前尝试初始化一次 ALSA 混音器路由 */
-    configure_alsa_mixer(true, false);
-
     *stream_out = &out->stream;
     ALOGI("open_output_stream: rate=%u ch_mask=0x%x fmt=0x%x",
           out->sample_rate, out->channel_mask, out->format);
@@ -171,7 +165,7 @@ static int adev_open_input_stream(audio_hw_device_t *dev, audio_io_handle_t hand
                                   audio_devices_t devices, audio_config_t *config,
                                   audio_stream_in_t **stream_in, audio_input_flags_t flags,
                                   const char *address, audio_source_t source) {
-    (void)handle; (void)flags; (void)address; (void)source;
+    (void)handle; (void)flags; (void)address;
     if (!stream_in) return -EINVAL;
     *stream_in = NULL;
 
@@ -217,7 +211,7 @@ static int adev_open_input_stream(audio_hw_device_t *dev, audio_io_handle_t hand
     in->stream.get_input_frames_lost = in_get_input_frames_lost;
     in->stream.get_capture_position = in_get_capture_position;
 
-    configure_alsa_mixer(false, true);
+    in->source = source;
 
     *stream_in = &in->stream;
     ALOGI("open_input_stream: rate=%u ch_mask=0x%x fmt=0x%x",

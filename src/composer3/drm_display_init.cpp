@@ -155,7 +155,6 @@ bool DrmDisplay::init() {
                   width, height, mode.vrefresh, vsync_period_ns, conn_id, crtc_id, plane_id);
 
             slots.resize(16);
-            allocate_blank_fb_unlocked();
             present_boot_splash_unlocked();
             int rfd_ready = open("/dev/elish618_drm_ready", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
             if (rfd_ready >= 0) close(rfd_ready);
@@ -165,53 +164,6 @@ bool DrmDisplay::init() {
     }
     ALOGE("no usable DRM KMS display found");
     return false;
-}
-
-void DrmDisplay::allocate_blank_fb_unlocked() {
-    uint32_t stride_px = e6_align_up((uint32_t)width, 64);
-    uint32_t stride_b  = stride_px * 4U;
-    size_t   buf_sz    = ((size_t)stride_b * (uint32_t)height + 4095U) & ~4095U;
-
-    int hfd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-    if (hfd < 0) return;
-    struct dma_heap_allocation_data req {};
-    req.len = buf_sz;
-    req.fd_flags = O_RDWR | O_CLOEXEC;
-    if (ioctl(hfd, DMA_HEAP_IOCTL_ALLOC, &req) < 0) {
-        close(hfd);
-        return;
-    }
-    close(hfd);
-    int dfd = (int)req.fd;
-
-    void* mp = mmap(nullptr, buf_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
-    if (mp != MAP_FAILED) {
-        struct dma_buf_sync s_start { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
-        (void)ioctl(dfd, DMA_BUF_IOCTL_SYNC, &s_start);
-        memset(mp, 0, buf_sz);
-        struct dma_buf_sync s_end { DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
-        (void)ioctl(dfd, DMA_BUF_IOCTL_SYNC, &s_end);
-        munmap(mp, buf_sz);
-    }
-
-    uint32_t gem = 0;
-    if (drmPrimeFDToHandle(fd, dfd, &gem) != 0) {
-        close(dfd);
-        return;
-    }
-    uint32_t handles[4] = { gem, 0, 0, 0 };
-    uint32_t pitches[4] = { stride_b, 0, 0, 0 };
-    uint32_t offsets[4] = { 0, 0, 0, 0 };
-    uint32_t fb_id = 0;
-    if (drmModeAddFB2(fd, (uint32_t)width, (uint32_t)height, E6_DRM_FORMAT_XBGR8888,
-                      handles, pitches, offsets, &fb_id, 0) != 0) {
-        struct drm_gem_close creq { gem, 0 };
-        drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &creq);
-        close(dfd);
-        return;
-    }
-    blank_fb_ = DrmFb { fb_id, gem, (uint32_t)width, (uint32_t)height,
-                        stride_b, E6_DRM_FORMAT_XBGR8888, dfd };
 }
 
 void DrmDisplay::present_boot_splash_unlocked() {
@@ -328,23 +280,11 @@ void DrmDisplay::present_boot_splash_unlocked() {
     drmModeCrtcPtr cur_crtc = drmModeGetCrtc(fd, crtc_id);
     bool sw_active = (cur_crtc && cur_crtc->mode_valid);
     if (cur_crtc) drmModeFreeCrtc(cur_crtc);
-    /* 内核 0008 补丁已在首次 dpu_kms_enable_commit() 主动关闭 UEFI timing engine，
-     * 因此首次冷启动只需单次 0->1 atomic modeset，省去旧版 1->0->1 约 570ms 额外黑屏；
-     * 运行期若面板已灭屏则同步保护 nt36523 触控固件。 */
-    bool first_boot_init = (access("/dev/elish618_drm_ready", F_OK) != 0);
-    bool need_nvt_resync = (!first_boot_init && !sw_active);
-    if (need_nvt_resync) {
-        sync_nvt_touch_pm(true);
-    }
-
-    int r = commit_splash(first_boot_init ? true : !sw_active);
+    // 冷启动时由第一次原子提交接管 ABL 画面。触控随 DRM 的面板通知启动。
+    bool first_boot_init = access("/dev/elish618_drm_ready", F_OK) != 0;
+    int r = commit_splash(first_boot_init || !sw_active);
     int64_t t_commit = monotonic_ns();
-    if (need_nvt_resync && r == 0) {
-        usleep(18000);
-        sync_nvt_touch_pm(false);
-    }
-    write_sysfs_str("/sys/class/backlight/ktz8866-backlight/bl_power", "0");
-    write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "1350");
+    if (r == 0) apply_brightness_unlocked();
     int64_t t_unmute = monotonic_ns();
 
     auto read_sysfs_trim = [](const char* path, char* out, size_t cap) {
@@ -413,7 +353,7 @@ void DrmDisplay::destroy_fb_unlocked(DrmFb& fb) {
 
 void DrmDisplay::flush_retired_unlocked() {
     for (auto it = retired_fbs.begin(); it != retired_fbs.end(); ) {
-        if (it->fb_id != active_fb_id && it->fb_id != blank_fb_.fb_id) {
+        if (it->fb_id != active_fb_id) {
             destroy_fb_unlocked(*it);
             it = retired_fbs.erase(it);
         } else {

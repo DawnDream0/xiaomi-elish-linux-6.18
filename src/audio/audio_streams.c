@@ -67,21 +67,30 @@ audio_devices_t out_get_device(const audio_stream_t *s) {
 }
 
 int out_set_device(audio_stream_t *s, audio_devices_t device) {
+    if (device & AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_MASK) return -ENODEV;
     elish_stream_out_t *out = (elish_stream_out_t *)s;
-    out->devices = device;
-    configure_playback_route((device & AUDIO_DEVICE_OUT_WIRED_MASK) != 0);
-    return 0;
+    pthread_mutex_lock(&out->lock);
+    elish_audio_device_t *adev = out->dev;
+    pthread_mutex_lock(&adev->out_pcm_lock);
+    bool headphone = (device & AUDIO_DEVICE_OUT_WIRED_MASK) != 0;
+    int status = 0;
+    if (adev->shared_out_fd >= 0 && headphone != adev->headphone) {
+        status = configure_playback_route(headphone, adev->mode);
+        if (!status) adev->headphone = headphone;
+    }
+    if (!status) out->devices = device;
+    pthread_mutex_unlock(&adev->out_pcm_lock);
+    pthread_mutex_unlock(&out->lock);
+    return status;
 }
 
 int out_set_parameters(audio_stream_t *s, const char *kv_pairs) {
-    elish_stream_out_t *out = (elish_stream_out_t *)s;
     if (kv_pairs) {
         const char *p = strstr(kv_pairs, "routing=");
         if (p) {
             unsigned long dev = strtoul(p + 8, NULL, 0);
             if (dev != 0) {
-                out->devices = (audio_devices_t)dev;
-                configure_playback_route((out->devices & AUDIO_DEVICE_OUT_WIRED_MASK) != 0);
+                return out_set_device(s, (audio_devices_t)dev);
             }
         }
     }
@@ -100,7 +109,7 @@ int out_add_remove_effect(const audio_stream_t *s, void *effect) {
 
 uint32_t out_get_latency(const audio_stream_out_t *s) {
     (void)s;
-    return (HW_BUFFER_FRAMES * 1000U) / HW_RATE; /* 80ms */
+    return (HW_BUFFER_FRAMES * 1000U) / HW_RATE; /* 8 个 20ms 周期 */
 }
 
 int out_set_volume(audio_stream_out_t *s, float left, float right) {
@@ -130,14 +139,17 @@ static void convert_to_s16_stereo(const void *src, audio_format_t fmt, uint32_t 
     for (size_t i = 0; i < frames; ++i) {
         int32_t sl = 0, sr = 0;
         switch (fmt) {
+        case AUDIO_FORMAT_PCM_8_BIT:
+            // Android 8 位 PCM 的静音值为 128，每声道只占一个字节。
+            sl = ((int32_t)p8[i * ch] - 128) * 256;
+            sr = ch >= 2 ? ((int32_t)p8[i * ch + 1] - 128) * 256 : sl;
+            break;
         case AUDIO_FORMAT_PCM_24_BIT_PACKED: {
             const uint8_t *f0 = p8 + i * ch * 3;
-            int32_t v0 = ((int32_t)(int8_t)f0[2] << 16) | ((int32_t)f0[1] << 8) | (int32_t)f0[0];
-            sl = v0 >> 8;
+            sl = (int32_t)(int8_t)f0[2] * 256 + f0[1];
             if (ch >= 2) {
                 const uint8_t *f1 = f0 + 3;
-                int32_t v1 = ((int32_t)(int8_t)f1[2] << 16) | ((int32_t)f1[1] << 8) | (int32_t)f1[0];
-                sr = v1 >> 8;
+                sr = (int32_t)(int8_t)f1[2] * 256 + f1[1];
             } else {
                 sr = sl;
             }
@@ -196,60 +208,40 @@ ssize_t out_write(audio_stream_out_t *s, const void *buffer, size_t bytes) {
     float gl = out->vol_l * master_gain;
     float gr = out->vol_r * master_gain;
 
-    bool wrote_hw = false;
+    // ALSA 返回成功也可能只写入部分帧。只有声卡接收的数据才能推进播放位置。
+    size_t written = 0;
+    int status = 0;
     pthread_mutex_lock(&adev->out_pcm_lock);
     if (adev->shared_out_fd < 0) {
-        configure_playback_route((out->devices & AUDIO_DEVICE_OUT_WIRED_MASK) != 0);
-        adev->shared_out_fd = open_alsa_pcm("/dev/snd/pcmC0D0p", false);
-    }
-    if (adev->shared_out_fd >= 0) {
-        size_t rem = total_frames;
-        const uint8_t *src_ptr = (const uint8_t *)buffer;
-        wrote_hw = true;
-
-        while (rem > 0) {
-            size_t chunk = (rem > HW_BUFFER_FRAMES) ? HW_BUFFER_FRAMES : rem;
-            convert_to_s16_stereo(src_ptr, out->format, ch, chunk, gl, gr, out->conv_buf);
-
-            struct snd_xferi xfer;
-            memset(&xfer, 0, sizeof(xfer));
-            xfer.buf = out->conv_buf;
-            xfer.frames = (snd_pcm_uframes_t)chunk;
-
-            if (ioctl(adev->shared_out_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) < 0) {
-                /* 注意：主线 q6asm-dai 在 STOPPED 状态直接调用 PREPARE 会泄漏 ADSP 会话返回 0x9，必须 close 后完整重开 */
-                int err = errno;
-                ioctl(adev->shared_out_fd, SNDRV_PCM_IOCTL_DROP, 0);
-                close(adev->shared_out_fd);
-                adev->shared_out_fd = open_alsa_pcm("/dev/snd/pcmC0D0p", false);
-                if (adev->shared_out_fd >= 0 &&
-                    ioctl(adev->shared_out_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) == 0) {
-                    src_ptr += chunk * fsz;
-                    rem -= chunk;
-                    continue;
-                }
-                ALOGW("ALSA playback write failed (%s), switching to timed fallback", strerror(err));
-                if (adev->shared_out_fd >= 0) {
-                    close(adev->shared_out_fd);
-                    adev->shared_out_fd = -1;
-                }
-                wrote_hw = false;
-                break;
-            }
-            src_ptr += chunk * fsz;
-            rem -= chunk;
+        adev->headphone = (out->devices & AUDIO_DEVICE_OUT_WIRED_MASK) != 0;
+        status = configure_playback_route(adev->headphone, adev->mode);
+        if (!status) {
+            adev->shared_out_fd = open_alsa_pcm("/dev/snd/pcmC0D0p", false);
+            if (adev->shared_out_fd < 0) status = -EIO;
         }
     }
-    pthread_mutex_unlock(&adev->out_pcm_lock);
-
-    out->rendered_frames += total_frames;
-    pthread_mutex_unlock(&out->lock);
-
-    if (!wrote_hw) {
-        useconds_t us = (useconds_t)((total_frames * 1000000ULL) / out->sample_rate);
-        if (us > 0) usleep(us);
+    while (!status && written < total_frames) {
+        size_t chunk = total_frames - written;
+        if (chunk > HW_BUFFER_FRAMES) chunk = HW_BUFFER_FRAMES;
+        convert_to_s16_stereo((const uint8_t *)buffer + written * fsz, out->format,
+                              ch, chunk, gl, gr, out->conv_buf);
+        struct snd_xferi xfer = { .buf = out->conv_buf, .frames = chunk };
+        if (ioctl(adev->shared_out_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) < 0)
+            status = -errno;
+        else if (xfer.result == 0)
+            status = -EIO;
+        else
+            written += xfer.result;
     }
-    return (ssize_t)bytes;
+    if (status && adev->shared_out_fd >= 0) {
+        // q6asm 在 STOPPED 状态重复 PREPARE 会泄漏会话，下一次写入重新打开。
+        close(adev->shared_out_fd);
+        adev->shared_out_fd = -1;
+    }
+    pthread_mutex_unlock(&adev->out_pcm_lock);
+    out->rendered_frames += written;
+    pthread_mutex_unlock(&out->lock);
+    return written ? (ssize_t)(written * fsz) : status;
 }
 
 int out_get_render_position(const audio_stream_out_t *s, uint32_t *dsp_frames) {
@@ -329,12 +321,28 @@ audio_devices_t in_get_device(const audio_stream_t *s) {
 }
 
 int in_set_device(audio_stream_t *s, audio_devices_t device) {
-    ((elish_stream_in_t *)s)->devices = device;
+    elish_stream_in_t *in = (elish_stream_in_t *)s;
+    pthread_mutex_lock(&in->lock);
+    if (device != in->devices) {
+        // 采集设备变化时先结束当前数据流，下一次读取按新麦克风重新建路。
+        if (in->pcm_fd >= 0) {
+            ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_DROP, 0);
+            close(in->pcm_fd);
+            in->pcm_fd = -1;
+        }
+        in->devices = device;
+        in->standby = true;
+    }
+    pthread_mutex_unlock(&in->lock);
     return 0;
 }
 
 int in_set_parameters(audio_stream_t *s, const char *kv_pairs) {
-    (void)s; (void)kv_pairs;
+    const char *route = kv_pairs ? strstr(kv_pairs, "routing=") : NULL;
+    if (route) {
+        audio_devices_t device = (audio_devices_t)strtoul(route + 8, NULL, 0);
+        if (device) return in_set_device(s, device);
+    }
     return 0;
 }
 
@@ -371,80 +379,85 @@ ssize_t in_read(audio_stream_in_t *s, void *buffer, size_t bytes) {
     uint32_t out_ch = (in->channel_mask == AUDIO_CHANNEL_IN_MONO) ? 1U : 2U;
 
     pthread_mutex_lock(&in->lock);
-    if (in->standby || in->pcm_fd < 0) {
-        in->standby = false;
-        in->pcm_fd = open_alsa_pcm("/dev/snd/pcmC0D1c", true);
-    }
-
-    bool got_hw = false;
-    if (in->pcm_fd >= 0 && !in->dev->mic_mute) {
-        size_t hw_frames = ((uint64_t)req_frames * HW_RATE + in->sample_rate - 1) / in->sample_rate;
-        if (hw_frames > HW_BUFFER_FRAMES) hw_frames = HW_BUFFER_FRAMES;
-
-        struct pollfd pfd = { .fd = in->pcm_fd, .events = POLLIN, .revents = 0 };
-        /* 若流尚未启动，先发一次非阻塞 READI 触发 start_threshold=1 */
-        struct snd_xferi xfer;
-        memset(&xfer, 0, sizeof(xfer));
-        xfer.buf = in->hw_buf;
-        xfer.frames = (snd_pcm_uframes_t)hw_frames;
-
-        int rc = ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
-        if (rc < 0 && errno == EAGAIN) {
-            if (poll(&pfd, 1, 60) > 0 && (pfd.revents & POLLIN)) {
-                rc = ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
-            }
-        }
-        if (rc < 0 && (errno == EPIPE || errno == ESTRPIPE)) {
-            /* 与播放通路一致：主线 q6asm-dai 遇到 XRUN/挂起必须 close 后完整重开，避免直接 PREPARE 泄漏 ADSP 会话 */
-            ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_DROP, 0);
+    // 只有用户明确静音才合成静音帧。停止采集，避免解除静音后读出旧录音。
+    if (in->dev->mic_mute) {
+        if (in->pcm_fd >= 0) {
             close(in->pcm_fd);
-            in->pcm_fd = open_alsa_pcm("/dev/snd/pcmC0D1c", true);
-            if (in->pcm_fd >= 0) {
-                rc = ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
-                if (rc < 0 && errno == EAGAIN) {
-                    pfd.fd = in->pcm_fd;
-                    pfd.revents = 0;
-                    if (poll(&pfd, 1, 60) > 0 && (pfd.revents & POLLIN)) {
-                        rc = ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
-                    }
-                }
-            }
-        }
-
-        if (rc == 0 && xfer.result > 0) {
-            int16_t *dst16 = (int16_t *)buffer;
-            size_t avail = (size_t)xfer.result;
-            for (size_t i = 0; i < req_frames; ++i) {
-                size_t si = (i * avail) / req_frames;
-                if (si >= avail) si = avail - 1;
-                int16_t l = in->hw_buf[si * 2 + 0];
-                int16_t r = in->hw_buf[si * 2 + 1];
-                if (out_ch == 1) {
-                    dst16[i] = (int16_t)(((int32_t)l + (int32_t)r) / 2);
-                } else {
-                    dst16[i * 2 + 0] = l;
-                    dst16[i * 2 + 1] = r;
-                }
-            }
-            got_hw = true;
-        } else if (rc < 0 && errno != EAGAIN) {
-            ALOGW("ALSA capture read failed (%s), resetting pcmC0D1c", strerror(errno));
-            if (in->pcm_fd >= 0) {
-                ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_DROP, 0);
-                close(in->pcm_fd);
-                in->pcm_fd = -1;
-            }
+            in->pcm_fd = -1;
             in->standby = true;
         }
-    }
-
-    in->captured_frames += req_frames;
-    pthread_mutex_unlock(&in->lock);
-
-    if (!got_hw) {
         memset(buffer, 0, bytes);
-        useconds_t us = (useconds_t)((req_frames * 1000000ULL) / in->sample_rate);
-        if (us > 0) usleep(us);
+        in->captured_frames += req_frames;
+        pthread_mutex_unlock(&in->lock);
+        usleep((useconds_t)(req_frames * 1000000ULL / in->sample_rate));
+        return (ssize_t)bytes;
     }
-    return (ssize_t)bytes;
+
+    int status = 0;
+    if (in->pcm_fd < 0) {
+        status = configure_capture_route(in);
+        if (status) goto done;
+        in->pcm_fd = open_alsa_pcm("/dev/snd/pcmC0D1c", true);
+        if (in->pcm_fd < 0) {
+            status = -EIO;
+            goto done;
+        }
+        in->standby = false;
+    }
+
+    // 非阻塞 READI 启动采集。短读继续填充同一段，避免把缺失的帧拉伸成慢放。
+    size_t needed = (req_frames * (uint64_t)HW_RATE + in->sample_rate - 1) / in->sample_rate;
+    if (needed > HW_BUFFER_FRAMES) {
+        req_frames = HW_BUFFER_FRAMES * in->sample_rate / HW_RATE;
+        needed = HW_BUFFER_FRAMES;
+    }
+    size_t received = 0;
+    while (received < needed) {
+        struct snd_xferi xfer = {
+            .buf = in->hw_buf + received * HW_CHANNELS,
+            .frames = needed - received,
+        };
+        if (ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) < 0) {
+            status = -errno;
+            if (status == -EAGAIN) {
+                struct pollfd pfd = { .fd = in->pcm_fd, .events = POLLIN };
+                int ready = poll(&pfd, 1, 60);
+                if (ready > 0 && (pfd.revents & POLLIN)) {
+                    status = 0;
+                    continue;
+                }
+                status = ready < 0 ? -errno : ready == 0 ? -ETIMEDOUT : -EIO;
+            }
+            break;
+        }
+        if (!xfer.result) {
+            status = -EIO;
+            break;
+        }
+        received += xfer.result;
+    }
+    if (status) {
+        close(in->pcm_fd);
+        in->pcm_fd = -1;
+        in->standby = true;
+        goto done;
+    }
+
+    int16_t *dst = buffer;
+    for (size_t i = 0; i < req_frames; ++i) {
+        size_t si = i * HW_RATE / in->sample_rate;
+        int16_t l = in->hw_buf[si * 2];
+        int16_t r = (in->devices == AUDIO_DEVICE_IN_WIRED_HEADSET ||
+                     in->devices == AUDIO_DEVICE_IN_BACK_MIC) ? l : in->hw_buf[si * 2 + 1];
+        if (out_ch == 1)
+            dst[i] = (int16_t)(((int32_t)l + r) / 2);
+        else {
+            dst[i * 2] = l;
+            dst[i * 2 + 1] = r;
+        }
+    }
+    in->captured_frames += req_frames;
+done:
+    pthread_mutex_unlock(&in->lock);
+    return status ? status : (ssize_t)(req_frames * fsz);
 }

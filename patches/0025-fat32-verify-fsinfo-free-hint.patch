@@ -1,0 +1,38 @@
+Subject: [PATCH] fat: validate the FAT32 FSInfo free-cluster hint on writeback
+
+Android 的 fsck_msdos 会纠正指向已占用簇的 FSInfo 提示。prev_free
+记录的是上一次分配结果，写回前核对下一个候选簇。保留现有分配策略、
+文件系统检查和脏标记处理。
+
+--- a/fs/fat/misc.c
++++ b/fs/fat/misc.c
+@@ -89,10 +89,25 @@ int fat_clusters_flush(struct super_block *sb)
+ 		       le32_to_cpu(fsinfo->signature2),
+ 		       sbi->fsinfo_sector);
+ 	} else {
+-		if (sbi->free_clusters != -1)
+-			fsinfo->free_clusters = cpu_to_le32(sbi->free_clusters);
+-		if (sbi->prev_free != -1)
+-			fsinfo->next_cluster = cpu_to_le32(sbi->prev_free);
++		struct fat_entry fatent;
++		unsigned int next;
++
++		/* prev_free 是上次分配的簇，不能直接作为空闲簇提示。
++		 * 只核对下一项，已占用就按 FAT32 规范写入未知值，
++		 * 不在写回路径遍历整张 FAT。
++		 */
++		mutex_lock(&sbi->fat_lock);
++		next = sbi->prev_free + 1;
++		if (!fat_valid_entry(sbi, next))
++			next = FAT_START_ENT;
++		fatent_init(&fatent);
++		if (fat_ent_read(sbi->fat_inode, &fatent, next) != FAT_ENT_FREE)
++			next = U32_MAX;
++		fatent_brelse(&fatent);
++		if (sbi->free_clusters != -1)
++			fsinfo->free_clusters = cpu_to_le32(sbi->free_clusters);
++		fsinfo->next_cluster = cpu_to_le32(next);
++		mutex_unlock(&sbi->fat_lock);
+ 		mark_buffer_dirty(bh);
+ 	}
+ 	brelse(bh);

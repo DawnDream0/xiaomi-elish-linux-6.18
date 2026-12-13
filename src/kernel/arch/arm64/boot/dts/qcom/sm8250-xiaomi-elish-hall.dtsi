@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* 原厂 K81A 的 hall_key1 与合盖开关是两路独立输入。
+ * 与打包时的 dtc 覆盖层共用，数字依次对应低有效、EV_SW、SW_TABLET_MODE。
+ */
+&gpio_keys {
+	key-hall-tablet {
+		label = "hall_key1";
+		gpios = <&tlmm 121 1>;
+		linux,input-type = <5>;
+		linux,code = <1>;
+		debounce-interval = <15>;
+		wakeup-source;
+	};
+};

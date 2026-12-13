@@ -1,0 +1,5 @@
+deploy/fastboot/*.bat text eol=crlf
+deploy/fastboot/*.sh text eol=lf
+
+# 统一差异格式要求每行上下文以一个空格开头，空行和制表符缩进也要保留。
+*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

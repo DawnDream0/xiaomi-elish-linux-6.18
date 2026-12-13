@@ -6,7 +6,7 @@
 #define ELISH618_CAMERA_COMMON_H_
 
 #include "include/hardware_camera3.h"
-#include "elish618_gralloc.h"
+#include "graphics/elish618_gralloc.h"
 
 #include <android/log.h>
 #include <camera/NdkCameraMetadataTags.h>

@@ -31,7 +31,7 @@ def read_ramdisk_lines(*rel_parts: str) -> list[str]:
 def build_init_rc_bytes(no_root: bool = False) -> bytes:
     disabled_svcs = read_ramdisk_lines("disabled_419_services.txt")
     header = "\n".join(
-        f"service {svc} /system/bin/true\n    override\n    disabled\n    oneshot\n"
+        f"service {svc} /system/bin/true\n    user nobody\n    override\n    disabled\n    oneshot\n"
         for svc in disabled_svcs
     )
     base_rc = read_ramdisk_bytes("init.elish618.base.rc").decode("utf-8")
@@ -114,11 +114,13 @@ def build_overlay_cpio(
 
     ramdisk_scripts = [
         "elish618_early.sh",
+        "elish618_common.sh",
+        "elish618_otg.sh",
+        "elish618_bt_audio.sh",
         "elish618_props.sh",
         "elish618_postfsdata.sh",
         "elish618_keymint.sh",
         "elish618_cam.sh",
-        "elish618_facesvc.sh",
         "elish618_adb.sh",
         "elish618_adb_guardian.sh",
         "elish618_watchdog.sh",
@@ -142,8 +144,13 @@ def build_overlay_cpio(
         with open(touch_ko, "rb") as f:
             chunks.append(cpio_entry("overlay.d/sbin/nt36523_ts.ko", 0o100644, f.read(), ino))
             ino += 1
-        for fw_rel in ("nt36523-csot.bin", "nt36523-boe.bin"):
-            fw_p = os.path.join("firmware", "novatek", fw_rel)
+        # K81A 的 CSOT 取原厂 fw-name。fw-pen-name 的 0x35 在唤醒后出现 FD 看门狗。
+        # BOE 没有实机对照，保留原先的手写笔固件。
+        for fw_rel, stock_name in (
+            ("nt36523-csot.bin", "novatek_nt36523_k81a_fw01.bin"),
+            ("nt36523-boe.bin", "novatek_nt36523_k81a_fw02_pen.bin"),
+        ):
+            fw_p = os.path.join("firmware", "novatek", stock_name)
             if os.path.isfile(fw_p):
                 with open(fw_p, "rb") as f:
                     chunks.append(cpio_entry(f"overlay.d/sbin/{fw_rel}", 0o100644, f.read(), ino))
@@ -154,7 +161,7 @@ def build_overlay_cpio(
             chunks.append(cpio_entry("overlay.d/sbin/ashmem_linux.ko", 0o100644, f.read(), ino))
             ino += 1
 
-    for vko in ("v4l2-mem2mem.ko", "videobuf2-dma-contig.ko", "venus-core.ko", "venus-dec.ko", "venus-enc.ko"):
+    for vko in ("elish_dual_fg.ko", "qcomtee.ko", "v4l2-mem2mem.ko", "videobuf2-dma-contig.ko", "venus-core.ko", "venus-dec.ko", "venus-enc.ko"):
         vp = os.path.join("dist", vko)
         if os.path.isfile(vp):
             with open(vp, "rb") as f:
@@ -172,7 +179,7 @@ def build_overlay_cpio(
             ("lib64/libcameraopt_jni.so",    "overlay.d/sbin/libcameraopt_jni.so", 0o100644),
             ("lib64/audio.primary.kona.so",  "overlay.d/sbin/audio64.primary.kona.so", 0o100644),
             ("lib32/audio.primary.kona.so",  "overlay.d/sbin/audio32.primary.kona.so", 0o100644),
-            ("elish618_facesvc.jar",         "overlay.d/sbin/elish618_facesvc.jar", 0o100644),
+            ("elish618_touch_settings.jar",  "overlay.d/sbin/elish618_touch_settings.jar", 0o100644),
             ("elish618_allocator",           "overlay.d/sbin/elish618_allocator", 0o100755),
             ("elish618_composer3",           "overlay.d/sbin/elish618_composer3", 0o100755),
             ("elish618_gatekeeper",          "overlay.d/sbin/elish618_gatekeeper", 0o100755),
@@ -375,7 +382,7 @@ def main() -> int:
     p.add_argument("--graphics-dir", default="build/graphics")
     p.add_argument("--touch-ko", default="dist/nt36523_ts.ko")
     p.add_argument("--ashmem-ko", default="dist/ashmem_linux.ko")
-    p.add_argument("--out", default="dist/boot-6.18.32-elish-v3.img")
+    p.add_argument("--out", default="dist/boot-6.18.32-elish.img")
     p.add_argument("--no-root", action="store_true", help="生成开机完成后停止 magiskd 并移除 su/magisk 入口的无 Root 版 boot")
     p.add_argument("--stock-419-adb-only", action="store_true")
     args = p.parse_args()

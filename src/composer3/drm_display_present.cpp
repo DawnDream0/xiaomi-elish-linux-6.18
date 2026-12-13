@@ -62,54 +62,6 @@ bool DrmDisplay::import_slot_unlocked(int32_t slot, const acomm::NativeHandle& n
     return true;
 }
 
-void DrmDisplay::commit_plane_fb_unlocked(const DrmFb& fb) {
-    if (fd < 0 || fb.fb_id == 0 || !modeset_done) return;
-    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
-    if (!req) return;
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_fb_id, fb.fb_id);
-    if (prop_plane_in_fence) {
-        drmModeAtomicAddProperty(req, plane_id, prop_plane_in_fence, (uint64_t)(int64_t)-1);
-    }
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_id, crtc_id);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_src_x, 0);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_src_y, 0);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_src_w, (uint64_t)fb.width << 16);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_src_h, (uint64_t)fb.height << 16);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_x, 0);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_y, 0);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_w, (uint64_t)width);
-    drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_h, (uint64_t)height);
-    if (drmModeAtomicCommit(fd, req, 0, nullptr) == 0) {
-        active_fb_id = fb.fb_id;
-    }
-    drmModeAtomicFree(req);
-}
-
-void DrmDisplay::reveal_wake_backlight_unlocked() {
-    wake_backlight_pending_.store(false, std::memory_order_release);
-    int restore_val = saved_wake_brightness_ > 0 ? saved_wake_brightness_ : 1350;
-    last_brightness_ = restore_val;
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%d", restore_val);
-    write_sysfs_str("/sys/class/backlight/ktz8866-backlight/bl_power", "0");
-    write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", buf);
-}
-
-void DrmDisplay::check_wake_backlight_timeout() {
-    if (!powered_on.load(std::memory_order_relaxed) ||
-        !wake_backlight_pending_.load(std::memory_order_acquire)) return;
-    std::unique_lock<std::mutex> lk(drm_mtx, std::try_to_lock);
-    if (!lk.owns_lock() || !powered_on.load() || !wake_backlight_pending_.load()) return;
-    if (monotonic_ns() - wake_request_ns_ >= 180000000LL) {
-        if (active_fb_id == blank_fb_.fb_id &&
-            last_valid_slot_ >= 0 && (size_t)last_valid_slot_ < slots.size() &&
-            slots[last_valid_slot_].fb_id != 0) {
-            commit_plane_fb_unlocked(slots[last_valid_slot_]);
-        }
-        reveal_wake_backlight_unlocked();
-    }
-}
-
 int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
     if (fd < 0 || !powered_on || slot < 0 || (size_t)slot >= slots.size()) {
         return -1;
@@ -124,7 +76,8 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
             boot_splash_active_ = false;
         } else {
             if (acquire_fence >= 0) {
-                wait_fence_fd(acquire_fence);
+                // 启动动画首帧可能还在 GPU 上写入，此时不能检查像素或阻塞合成线程数秒。
+                if (!wait_fence_fd_ms(acquire_fence, 100)) return -1;
                 acquire_fence = -1;
             }
             size_t nz = 0;
@@ -158,10 +111,12 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
 
     int plane_in_fence = -1;
     if (acquire_fence >= 0) {
+        // 同步提交时内核会在 ioctl 内等待 GPU，亮屏首帧用有上限的等待。
         if (modeset_done && prop_plane_in_fence != 0) {
             plane_in_fence = acquire_fence;
-        } else {
-            wait_fence_fd(acquire_fence);
+        } else if (!wait_fence_fd_ms(acquire_fence, 100)) {
+            ALOGW("clientTarget acquire fence timed out before presentation");
+            return -1;
         }
     }
 
@@ -197,10 +152,12 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
     int32_t out_fence = -1;
     int ret = -1;
     int commit_errno = 0;
-    if (!modeset_done) {
-        drmModeAtomicReqPtr req = build_atomic_req(true, &out_fence);
+    const bool need_modeset = !modeset_done.load();
+    if (need_modeset) {
+        // 唤醒首帧必须完成翻转，后续帧恢复非阻塞提交和 120 Hz 节奏。
+        drmModeAtomicReqPtr req = build_atomic_req(need_modeset, &out_fence);
         if (!req) return -1;
-        ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+        ret = drmModeAtomicCommit(fd, req, need_modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0, nullptr);
         commit_errno = errno;
         drmModeAtomicFree(req);
     } else {
@@ -236,12 +193,13 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
             }
         }
         if (ret != 0 && commit_errno == EINVAL) {
-            if (plane_in_fence >= 0) {
-                wait_fence_fd_ms(plane_in_fence, 100);
-                plane_in_fence = -1;
-            }
             if (out_fence >= 0) close(out_fence);
             out_fence = -1;
+            if (!wait_fence_fd_ms(plane_in_fence, 100)) {
+                ALOGW("dropping unfinished frame before modeset retry");
+                return -1;
+            }
+            plane_in_fence = -1;
             drmModeAtomicReqPtr sync_req = build_atomic_req(true, &out_fence);
             if (!sync_req) return -1;
             ret = drmModeAtomicCommit(fd, sync_req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
@@ -265,13 +223,12 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
 
     modeset_done = true;
     active_fb_id = fb.fb_id;
-    last_valid_slot_ = slot;
     frame_count++;
 
-    if (wake_backlight_pending_) {
-        reveal_wake_backlight_unlocked();
-    } else if (frame_count == 1) {
-        write_sysfs_str("/sys/class/backlight/ktz8866-backlight/bl_power", "0");
+    // 首帧提交使用同步 modeset，返回时当前用户的画面已经交给扫描引擎。
+    if (need_modeset) {
+        apply_brightness_unlocked();
+        ALOGI("display first frame fb=%u", fb.fb_id);
     }
     if ((frame_count % 2400) == 0) {
         ALOGI("presented frame #%" PRIu64 " (fb=%u %ux%u 120Hz zero-copy)",
@@ -281,13 +238,6 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
     return out_fence;
 }
 
-/**
- * 串行化双通道 MIPI-DSI 与 NT36523 主从级联 TDDI 电源时序：
- * - 息屏：先关背光 -> 排空在途原子翻转 -> 同步挂起触控固件 (0x11 深睡) -> 关闭 CRTC ACTIVE=0，
- *   消除息屏期间低功耗降频引发的 dsi_err_worker FIFO 欠载与 0xFD 看门狗复位死循环；
- * - 唤醒：全程保持背光全黑 -> 先开启 CRTC ACTIVE=1 建立稳定 120Hz 双路 DSI 时钟 ->
- *   静默重刷触控固件并等待 tx_auto_copy_mode 完全结束 -> 待锁屏首帧上屏后再点亮背光，彻底根除闪屏与花屏。
- */
 static void apply_display_perf_floors(bool active) {
     if (active) {
         write_sysfs_str("/sys/class/devfreq/3d00000.gpu/polling_interval", "10");
@@ -305,132 +255,54 @@ static void apply_display_perf_floors(bool active) {
     }
 }
 
-void DrmDisplay::set_power(bool on) {
+bool DrmDisplay::set_power(bool on) {
     std::lock_guard<std::mutex> lk(drm_mtx);
-    if (on) {
-        apply_display_perf_floors(true);
-        if (powered_on.load()) {
-            set_nvt_touch_inhibited(false);
-            reveal_wake_backlight_unlocked();
-            return;
+    if (on == powered_on.load()) return true;
+
+    // 唤醒只接受新提交的客户帧。第一次 present 同时启用 CRTC 和图层，
+    // 不复用息屏前的应用画面，不提交额外的常驻黑帧。
+    if (!on && modeset_done.load()) {
+        drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+        if (!req) return false;
+        drmModeAtomicAddProperty(req, plane_id, prop_plane_fb_id, 0);
+        drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_id, 0);
+        drmModeAtomicAddProperty(req, conn_id, prop_conn_crtc_id, 0);
+        drmModeAtomicAddProperty(req, crtc_id, prop_crtc_active, 0);
+        drmModeAtomicAddProperty(req, crtc_id, prop_crtc_mode_id, 0);
+        int ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+        drmModeAtomicFree(req);
+        if (ret) {
+            ALOGE("display power off: %s", strerror(errno));
+            return false;
         }
+        // DRM 已依次通知触控、关背光和停流。亮度归零保证下次只在首帧后点亮。
         write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0");
-        write_sysfs_str("/sys/class/backlight/ktz8866-backlight/bl_power", "4");
-
-        if (fd >= 0 && !modeset_done.load() && blank_fb_.fb_id != 0) {
-            drmModeAtomicReqPtr on_req = drmModeAtomicAlloc();
-            if (on_req) {
-                drmModeAtomicAddProperty(on_req, conn_id, prop_conn_crtc_id, crtc_id);
-                drmModeAtomicAddProperty(on_req, crtc_id, prop_crtc_active, 1);
-                drmModeAtomicAddProperty(on_req, crtc_id, prop_crtc_mode_id, mode_blob_id);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_fb_id, blank_fb_.fb_id);
-                if (prop_plane_in_fence) {
-                    drmModeAtomicAddProperty(on_req, plane_id, prop_plane_in_fence, (uint64_t)(int64_t)-1);
-                }
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_crtc_id, crtc_id);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_src_x, 0);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_src_y, 0);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_src_w, (uint64_t)blank_fb_.width << 16);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_src_h, (uint64_t)blank_fb_.height << 16);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_crtc_x, 0);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_crtc_y, 0);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_crtc_w, (uint64_t)width);
-                drmModeAtomicAddProperty(on_req, plane_id, prop_plane_crtc_h, (uint64_t)height);
-                int rr = drmModeAtomicCommit(fd, on_req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
-                drmModeAtomicFree(on_req);
-                if (rr == 0) {
-                    modeset_done.store(true);
-                    active_fb_id = blank_fb_.fb_id;
-                } else {
-                    ALOGE("DRM CRTC wake modeset failed: %s", strerror(errno));
-                }
-            }
-        }
-        usleep(18000);
-        sync_nvt_touch_pm(false);
-        set_nvt_touch_inhibited(false);
-
-        powered_on.store(true);
-        wake_request_ns_ = monotonic_ns();
-        wake_backlight_pending_.store(true, std::memory_order_release);
-        ALOGI("display wake ready (DSI 120Hz + TDDI fw synced while dark, awaiting lockscreen frame)");
-    } else {
+        modeset_done.store(false);
         boot_splash_active_ = false;
-        wake_backlight_pending_.store(false, std::memory_order_relaxed);
-        write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0");
-        write_sysfs_str("/sys/class/backlight/ktz8866-backlight/bl_power", "4");
-        set_nvt_touch_inhibited(true);
-        if (!powered_on.load()) {
-            return;
-        }
-        powered_on.store(false);
-        if (prev_out_fence >= 0) {
-            wait_fence_fd(prev_out_fence);
-            close(prev_out_fence);
-            prev_out_fence = -1;
-        }
-        usleep(12000);
-        sync_nvt_touch_pm(true);
-        if (fd >= 0 && modeset_done.load() && prop_crtc_active && prop_conn_crtc_id && prop_crtc_mode_id) {
-            drmModeAtomicReqPtr off_req = drmModeAtomicAlloc();
-            if (off_req) {
-                drmModeAtomicAddProperty(off_req, plane_id, prop_plane_fb_id, 0);
-                drmModeAtomicAddProperty(off_req, plane_id, prop_plane_crtc_id, 0);
-                drmModeAtomicAddProperty(off_req, conn_id, prop_conn_crtc_id, 0);
-                drmModeAtomicAddProperty(off_req, crtc_id, prop_crtc_active, 0);
-                drmModeAtomicAddProperty(off_req, crtc_id, prop_crtc_mode_id, 0);
-                int rr = drmModeAtomicCommit(fd, off_req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
-                drmModeAtomicFree(off_req);
-                if (rr == 0) {
-                    modeset_done.store(false);
-                    active_fb_id = 0;
-                } else {
-                    ALOGW("DRM CRTC power-off commit failed: %s", strerror(errno));
-                }
-            }
-        }
+        active_fb_id = 0;
+        if (prev_out_fence >= 0) close(prev_out_fence);
+        prev_out_fence = -1;
         flush_retired_unlocked();
-        apply_display_perf_floors(false);
-        ALOGI("display off (backlight=0, touch suspended, CRTC powered down)");
     }
+    apply_display_perf_floors(on);
+    powered_on.store(on);
+    return true;
+}
+
+void DrmDisplay::apply_brightness_unlocked() {
+    char value[16];
+    snprintf(value, sizeof(value), "%d", last_brightness_);
+    if (!write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", value))
+        ALOGE("backlight write: %s", strerror(errno));
 }
 
 void DrmDisplay::set_brightness(float b) {
+    if (!(b > 0.0f)) return;
     std::lock_guard<std::mutex> lk(drm_mtx);
-    if (!powered_on.load()) {
-        write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0");
-        write_sysfs_str("/sys/class/backlight/ktz8866-backlight/bl_power", "4");
-        return;
-    }
-    if (b <= 0.0f) {
-        return;
-    }
-    if (b > 1.0f) b = 1.0f;
-
-    char boot_done[PROP_VALUE_MAX] = {};
-    char anim_svc[PROP_VALUE_MAX]  = {};
-    __system_property_get("sys.boot_completed", boot_done);
-    __system_property_get("init.svc.bootanim", anim_svc);
-    int val = 1350;
-    if (boot_done[0] == '1' && strcmp(anim_svc, "running") != 0) {
-        if (b < 0.015f) {
-            val = (int)((b / 0.015f) * 853.0f + 0.5f);
-            if (val < 1) val = 1;
-        } else {
-            float curved = powf(b, 0.38f);
-            val = 550 + (int)(curved * 1497.0f + 0.5f);
-            if (val > 2047) val = 2047;
-        }
-    }
-    if (b >= 0.08f) {
-        saved_wake_brightness_ = val;
-    }
-    last_brightness_ = val;
-    if (wake_backlight_pending_) {
-        return;
-    }
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%d", val);
-    write_sysfs_str("/sys/class/backlight/ktz8866-backlight/bl_power", "0");
-    write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", buf);
+    b = std::min(b, 1.0f);
+    // 保持 KTZ8866 的低亮线性区和正常亮度曲线。
+    last_brightness_ = b < 0.015f
+        ? std::max(1, (int)lroundf(b * 853.0f / 0.015f))
+        : 550 + (int)lroundf(powf(b, 0.38f) * 1497.0f);
+    if (powered_on && modeset_done) apply_brightness_unlocked();
 }

@@ -1,20 +1,5 @@
 #!/system/bin/sh
-case "$(uname -r)" in
-  6.*) ;;
-  *) exit 0 ;;
-esac
-
-w=0
-while [ $w -lt 120 ]; do
-  if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] && [ -s /data/system/environ/classpath ]; then
-    break
-  fi
-  sleep 0.5
-  w=$((w + 1))
-done
-
-if [ -s /data/system/environ/classpath ]; then
-  eval "$(sed -nE 's/^[[:space:]]*export[[:space:]]+([^[:space:]]+)[[:space:]]+(.*)$/export \1="\2"/p' /data/system/environ/classpath)" 2>/dev/null || true
-fi
-export CLASSPATH=/dev/elish618_ov/elish618_facesvc.jar
+# 由 init 在开机完成后启动。依赖仅对本进程生效。
+export CLASSPATH=/dev/elish618_ov/face/elish618_facesvc.jar
+export LD_LIBRARY_PATH=/dev/elish618_ov/face
 exec /system/bin/app_process64 /system/bin --nice-name=elish618_facesvc com.elish618.facesvc.ElishFaceService

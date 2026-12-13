@@ -1,6 +1,6 @@
 #!/system/bin/sh
 logk() { echo "elish618_adb: $*" > /dev/kmsg 2>/dev/null; }
-logk "starting post-fs firmware/touch/ADB setup on $(uname -r)"
+logk "starting post-fs firmware/touch setup on $(uname -r)"
 
 case "$(uname -r)" in
   6.*) ;;
@@ -16,31 +16,75 @@ if [ -f /system/bin/flags_health_check ] && [ -x /dev/elish618_ov/noop.sh ] && !
 fi
 chmod 0666 /dev/dma_heap/system /dev/dri/card0 /dev/dri/card1 /dev/dri/renderD128 /dev/uinput /dev/uhid 2>/dev/null || true
 
+# 把原厂小端校准值转换为 Cirrus DSP 的大端 32 位控件。以控件读回值为准，
+# 不更改 persist，不运行出厂阻抗校准，也不在启动时播放测试音。
+write_speaker_cal() {
+  local control="$1 DSP1 Protection cd CAL_$2" value="$3"
+  tinymix -D 0 "$control" "$((value >> 24 & 255))" "$((value >> 16 & 255))" \
+    "$((value >> 8 & 255))" "$((value & 255))"
+  [ "$(tinymix -D 0 -v "$control" | tr -d '[:space:]')" = "$(printf '%08x' "$value")" ]
+}
+
+prepare_speakers() {
+  local i=0 amp path cal ambient checksum status chip dsp suffix
+  # DSP 预加载之后 ALSA 才异步注册 CAL_* 控件，按原厂顺序先预加载整组。
+  for amp in TRH TLH TRL TLL BRH BLH BLL BRL; do
+    tinymix -D 0 "$amp DSP1 Firmware" Protection || return 1
+    tinymix -D 0 "$amp DSP1 Preload Switch" 1 || return 1
+  done
+  # 按原厂 speaker1..8 顺序取校准值。wm_adsp 允许缺省 bin，只有加载了
+  # 该位置的保护系数才能使用原厂增益。地址顺序来自 K81A 两条 I2C 总线。
+  for chip in 3-0040 3-0041 3-0043 3-0042 1-0040 1-0041 1-0043 1-0042; do
+    amp=$(tr -d '\000' < "/sys/bus/i2c/drivers/cs35l41/$chip/of_node/sound-name-prefix")
+    suffix=$(printf '%s' "$amp" | tr A-Z a-z)
+    dsp="/sys/kernel/debug/asoc/Xiaomi-Pad-5-Pro/cs35l41.$chip/DSP1"
+    [ "$(cat "$dsp/bin_file_name")" = "cirrus/cs35l41-dsp1-spk-prot-elish-$suffix.bin" ] || return 1
+    [ "$(cat "$dsp/booted")" = Y ] || return 1
+    i=$((i+1))
+    path="/mnt/vendor/persist/audio/cs35l41_cal_spk$i"
+    read -r status cal ambient checksum <<EOF
+$(awk -F '[ =,]+' '{print $2, $6, $8, $10}' "$path.txt")
+EOF
+    [ "$status" = 1 ] && [ "$cal" -gt 0 ] && [ "$checksum" = "$((cal + status))" ] || return 1
+    [ "$(od -An -tu4 "$path.bin" | tr -d '[:space:]')" = "$cal" ] || return 1
+    write_speaker_cal "$amp" R "$cal" || return 1
+    write_speaker_cal "$amp" AMBIENT "$ambient" || return 1
+    write_speaker_cal "$amp" STATUS "$status" || return 1
+    write_speaker_cal "$amp" CHECKSUM "$checksum" || return 1
+  done
+  setprop vendor.audio.elish.protection.ready 1
+}
+
 # 1. 构建主线 Linux 6.18 固件映射目录 (/dev/elish618_fw)
 umask 022
 mkdir -p /dev/elish618_fw/novatek /dev/elish618_fw/qcom/sm8250/xiaomi/elish /dev/elish618_fw/ath11k/QCA6390/hw2.0 /dev/elish618_fw/qca
 echo -n "/dev/elish618_fw" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
 
-# 映射 Novatek NT36523 触控 + 手写笔固件（优先使用从原厂 4.19 boot.img .builtin_fw 提取进 ramdisk 的固件）
+# wm_adsp 使用小写的板名和功放位置选取系数。每颗 CS35L41 只使用自己的
+# 参数文件，不能把一份通用 bin 同时应用到高音、低音和左右声道。
+mkdir -p /dev/elish618_fw/cirrus
+ln -sf /vendor/firmware/cs35l41-dsp1-spk-prot.wmfw /dev/elish618_fw/cirrus/cs35l41-dsp1-spk-prot-elish.wmfw
+for amp in TRH TLH TRL TLL BRH BLH BLL BRL; do
+  suffix=$(printf '%s' "$amp" | tr A-Z a-z)
+  ln -sf "/vendor/firmware/$amp-cs35l41-dsp1-spk-prot.bin" "/dev/elish618_fw/cirrus/cs35l41-dsp1-spk-prot-elish-$suffix.bin"
+done
+
+# 映射 K81A 的触控和手写笔固件，优先使用 ramdisk 中从原厂提取的两个面板版本。
 if [ -f /debug_ramdisk/nt36523-csot.bin ]; then
   ln -sf /debug_ramdisk/nt36523-csot.bin /dev/elish618_fw/novatek/nt36523-csot.bin
-  ln -sf /debug_ramdisk/nt36523-csot.bin /dev/elish618_fw/novatek/nt36523.bin
 fi
 if [ -f /debug_ramdisk/nt36523-boe.bin ]; then
   ln -sf /debug_ramdisk/nt36523-boe.bin /dev/elish618_fw/novatek/nt36523-boe.bin
 fi
 for fwdir in /vendor/firmware /vendor/etc/firmware; do
-  if [ -f "$fwdir/novatek_nt36523_k81_fw01_pen.bin" ]; then
-    ln -sf "$fwdir/novatek_nt36523_k81_fw01_pen.bin" /dev/elish618_fw/novatek/nt36523-csot.bin
-    ln -sf "$fwdir/novatek_nt36523_k81_fw01_pen.bin" /dev/elish618_fw/novatek/nt36523.bin
-  elif [ -f "$fwdir/novatek_nt36523_k81a_fw01_pen.bin" ] && [ ! -e /dev/elish618_fw/novatek/nt36523-csot.bin ]; then
-    ln -sf "$fwdir/novatek_nt36523_k81a_fw01_pen.bin" /dev/elish618_fw/novatek/nt36523-csot.bin
-    ln -sf "$fwdir/novatek_nt36523_k81a_fw01_pen.bin" /dev/elish618_fw/novatek/nt36523.bin
+  if [ -f "$fwdir/novatek_nt36523_k81a_fw01.bin" ] && [ ! -e /dev/elish618_fw/novatek/nt36523-csot.bin ]; then
+    ln -sf "$fwdir/novatek_nt36523_k81a_fw01.bin" /dev/elish618_fw/novatek/nt36523-csot.bin
   fi
   if [ -f "$fwdir/novatek_nt36523_k81a_fw02_pen.bin" ] && [ ! -e /dev/elish618_fw/novatek/nt36523-boe.bin ]; then
     ln -sf "$fwdir/novatek_nt36523_k81a_fw02_pen.bin" /dev/elish618_fw/novatek/nt36523-boe.bin
   fi
 done
+ln -sf nt36523-csot.bin /dev/elish618_fw/novatek/nt36523.bin
 
 # 映射高通 ADSP / CDSP / SLPI 分段固件并唤醒远程处理器（电池管理 / GLINK / 传感器）
 if [ -d /vendor/firmware_mnt/image ]; then
@@ -92,7 +136,11 @@ run_iw() {
 tune_wifi_netdev() {
   nd="$1"
   [ -d "/sys/class/net/$nd" ] || return 0
-  run_iw dev "$nd" set power_save off || true
+  if [ "$nd" = wlan0 ] && [ "$SCREEN_PERF_STATE" = idle ]; then
+    run_iw dev "$nd" set power_save on || true
+  else
+    run_iw dev "$nd" set power_save off || true
+  fi
   if /system/bin/nsenter -t 1 -m -- /system/bin/ethtool -K "$nd" tx off >/dev/null 2>&1; then
     for rq in "/sys/class/net/$nd/queues/rx-"*/rps_cpus; do
       [ -f "$rq" ] && echo fe > "$rq" 2>/dev/null || true
@@ -103,7 +151,10 @@ tune_wifi_netdev() {
 # 创建并保持固定 NVRAM MAC 的 Wi-Fi Direct 专用接口 p2p0（澎湃智联/跨屏协同绑定固定接口名与对端信任 MAC）
 ensure_p2p0() {
   [ -d /sys/class/net/wlan0 ] || return 0
-  nv_p2p=$(sed -n 's/^wlan0=\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\).*/\1:\2:\3:\4:\5:\6/p' /mnt/vendor/persist/wlan/wlan_mac.bin 2>/dev/null | tr 'A-F' 'a-f' | head -n 1)
+  # 仅缓存已读取的原厂地址。persist 未就绪时仍会在下一轮重试。
+  if [ -z "$nv_p2p" ]; then
+    nv_p2p=$(sed -n 's/^wlan0=\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\)\([0-9A-Fa-f]\{2\}\).*/\1:\2:\3:\4:\5:\6/p' /mnt/vendor/persist/wlan/wlan_mac.bin 2>/dev/null | tr 'A-F' 'a-f' | head -n 1)
+  fi
   wmac="$nv_p2p"
   [ -z "$wmac" ] && wmac=$(cat /sys/class/net/wlan0/address 2>/dev/null)
   case "$wmac" in
@@ -193,19 +244,59 @@ ensure_p2p0() {
   cat /sys/devices/soc0/soc_id > /dev/elish618_hfs/socinfo/soc_id 2>/dev/null || echo "356" > /dev/elish618_hfs/socinfo/soc_id
   cat /sys/devices/soc0/revision > /dev/elish618_hfs/socinfo/revision 2>/dev/null || echo "2.1" > /dev/elish618_hfs/socinfo/revision
 
-  # 用精简必选传感器列表覆盖 sensors_list.txt（不写磁盘），使 vendor.sensors-hal-1-0 在 0.2s 内完成全部 45 个传感器注册
-  printf "accel\ngyro\n" > /dev/elish618_ov/min_sensors_list.txt
-  chmod 0644 /dev/elish618_ov/min_sensors_list.txt
-  if [ -f /mnt/vendor/persist/sensors/sensors_list.txt ]; then
-    umount /mnt/vendor/persist/sensors/sensors_list.txt 2>/dev/null || true
-    mount -o bind /dev/elish618_ov/min_sensors_list.txt /mnt/vendor/persist/sensors/sensors_list.txt 2>/dev/null || true
+  # SSC 只对启动清单里的类型计数，运行时追加的类型会让本次枚举多等 8 秒。
+  # 预填 elish 连续 9 次开机都上报的类型。追加写入仅落到 tmpfs，保留原厂校准目录。
+  sensor_list=/mnt/vendor/persist/sensors/sensors_list.txt
+  sensor_cache=/dev/elish618_ov/sensors_list.txt
+  if [ -f "$sensor_list" ] && ! grep -qF " $sensor_list " /proc/self/mounts; then
+    if printf '%s\n' accel gyro 3d_signature NonUi ambient_light ambient_light_back \
+        ambient_light_cal_strm ambient_light_cal_strm_back cct_front cct_front_strm \
+        device_orient game_rv geomag_rv gravity gyro_cal knuckle mag mag_cal oem13 \
+        oem_step_detector ori pedometer pickup psmd resampler rotv screen_down \
+        sensor_temperature sig_motion tilt > "$sensor_cache" &&
+       chown system:system "$sensor_cache" && chmod 0644 "$sensor_cache" &&
+       chcon u:object_r:vendor_persist_sensors_file:s0 "$sensor_cache" &&
+       mount -o bind "$sensor_cache" "$sensor_list" 2>/dev/kmsg; then
+      logk "prepared SSC sensor list in memory"
+    else
+      logk "SSC sensor list overlay unavailable, using vendor discovery"
+    fi
   fi
 
-  # 启动 SDSP SENSORS_PD (-s) 常驻监听、ADSP ROOT_PD 常驻监听与 SDSP 启动窗口期 10 秒 ROOT_PD 监听
+  # 先停旧的 SLPI 实例，再让监听进程打开新一代 FastRPC 节点。
+  # 两个 SDSP 域共用同一个设备。先建立根域监听，再启动传感器域。
+  slpi_state=
+  for rp in /sys/class/remoteproc/remoteproc*; do
+    [ "$(cat "$rp/name" 2>/dev/null)" = slpi ] || continue
+    slpi_state=$rp/state
+    if [ "$(cat "$slpi_state")" = running ]; then
+      echo stop > "$slpi_state" || logk "could not stop previous SLPI instance"
+    fi
+    break
+  done
+  registry=/dev/elish618_hfs/sensors/registry/registry/registry
+  registry_start=/dev/elish618_hfs/registry_start
+  touch "$registry_start"
+  root_ready=/dev/elish618_hfs/sdsp_root_ready
+  (
+    while true; do
+      if [ -e /dev/fastrpc-sdsp ]; then
+        ELISH_SDSP_ROOT=1 /debug_ramdisk/elish618_hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -R /dev/elish618_hfs >/dev/null 2>&1
+        rm -f "$root_ready"
+      fi
+      sleep 0.05
+    done
+  ) &
   (
     while true; do
       if [ -e /dev/fastrpc-sdsp ]; then
         chmod 0666 /dev/fastrpc-* 2>/dev/null || true
+        # 等待 init2 确认，旧版固件不响应时仍保留独立启动传感器域的能力。
+        sw=0
+        while [ ! -e "$root_ready" ] && [ "$sw" -lt 25 ]; do
+          sleep 0.02
+          sw=$((sw + 1))
+        done
         /debug_ramdisk/elish618_hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /dev/elish618_hfs >/dev/null 2>&1
       fi
       sleep 0.05
@@ -220,51 +311,71 @@ ensure_p2p0() {
       sleep 0.2
     done
   ) &
-  (
-    r_iter=0
-    while [ $r_iter -lt 250 ]; do
-      if [ -e /dev/fastrpc-sdsp ]; then
-        /debug_ramdisk/elish618_hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -R /dev/elish618_hfs >/dev/null 2>&1
-      fi
-      sleep 0.04
-      r_iter=$((r_iter + 1))
-    done
-  ) &
-
   for rp in /sys/class/remoteproc/remoteproc*; do
     rp_name=$(cat "$rp/name" 2>/dev/null)
     rp_state=$(cat "$rp/state" 2>/dev/null)
-    if [ "$rp_name" = "slpi" ]; then
-      if [ "$rp_state" = "running" ]; then
-        echo stop > "$rp/state" 2>/dev/null || true
-        sleep 0.25
-      fi
-      echo start > "$rp/state" 2>/dev/null && logk "started slpi with elish618_hexagonrpcd attached" || true
-    elif [ "$rp_state" = "offline" ]; then
+    if [ "$rp_state" = "offline" ]; then
       echo start > "$rp/state" 2>/dev/null && logk "started $(basename "$rp") ($rp_name)" || true
     fi
   done
 
-  sleep 2.2
+  # 只看进程和 remoteproc 的 running 会漏掉只读了 hw_platform 就停住的故障。
+  # 复制的旧配置不计入进度。检查本次启动在 tmpfs 生成的光感与惯性传感器配置。
+  registry_loaded() {
+    [ "$registry/lsm6dso_0" -nt "$registry_start" ] &&
+      [ "$registry/tcs3701" -nt "$registry_start" ]
+  }
+  wait_registry() {
+    remaining=40
+    while [ "$remaining" -gt 0 ]; do
+      registry_loaded && return 0
+      sleep 0.05
+      remaining=$((remaining - 1))
+    done
+    registry_loaded
+  }
+  # 仅在开机初始化阶段、HAL 尚未开始枚举时允许一次恢复。配置已开始写入时
+  # 不打断正在加载的 SLPI，避免对正常但较慢的冷启动重复复位。
+  if ! wait_registry && [ -n "$slpi_state" ] && [ -f "$registry_start" ] &&
+     [ "$(getprop init.svc.vendor.sensors-hal-1-0)" = stopped ] &&
+     [ "$(cat "$slpi_state")" = running ] &&
+     recent=$(find "$registry" -type f -newer "$registry_start" -print -quit 2>/dev/null) &&
+     [ -z "$recent" ]; then
+    logk "no SLPI registry writes, retrying sensor initialization once"
+    if echo stop > "$slpi_state"; then
+      rm -f "$root_ready"
+      echo start > "$slpi_state" && wait_registry || logk "SLPI retry did not complete"
+    fi
+  fi
+  if registry_loaded; then
+    logk "SLPI refreshed motion and light sensor registry"
+  else
+    logk "SLPI registry incomplete, allowing vendor discovery"
+  fi
   chmod 0666 /dev/fastrpc-* /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
-  setprop ctl.restart vendor.sensors-hal-1-0 2>/dev/null || setprop ctl.start vendor.sensors-hal-1-0 2>/dev/null || true
-  logk "restarted vendor.sensors-hal-1-0 with SLPI registry ready"
-  # 等待 ADSP APR 就绪后触发 lpass_tlmm (33c0000.pinctrl) 与 vamacro (3370000.codec) 绑定，拉起 RX/TX Macro、SoundWire 与 WCD938x 声卡
+  # class_start 可能已经启动 HAL，直接 start 可避免打断枚举并再等一次重启节流。
+  setprop ctl.start vendor.sensors-hal-1-0 2>/dev/null || logk "sensor HAL start request failed"
+  # ADSP 刚启动时，Q6AFE 的首次时钟申请偶尔超时，内核不会自动重试 -ETIMEDOUT。
+  # va_macro 禁用了驱动目录的 bind，使用平台总线重新匹配，绝不解绑工作中的声卡。
   swait=0
   while [ $swait -lt 60 ] && [ ! -e /dev/snd/controlC0 ]; do
-    if [ ! -e /sys/devices/platform/soc/33c0000.pinctrl/driver ] &&
-       [ "$(cat /sys/devices/platform/soc/33c0000.pinctrl/waiting_for_supplier 2>/dev/null)" = "0" ]; then
-      echo 33c0000.pinctrl > /sys/bus/platform/drivers/qcom-sm8250-lpass-lpi-pinctrl/bind 2>/dev/null && \
-        logk "bound 33c0000.pinctrl (lpass_tlmm) for WCD938x SoundWire audio" || true
-    fi
-    if [ ! -e /sys/devices/platform/soc/3370000.codec/driver ] &&
-       [ "$(cat /sys/devices/platform/soc/3370000.codec/waiting_for_supplier 2>/dev/null)" = "0" ]; then
-      echo 3370000.codec > /sys/bus/platform/drivers/lpass_va_macro/bind 2>/dev/null && \
-        logk "bound 3370000.codec (vamacro) for RX/TX macro fsgen clock" || true
-    fi
+    for audio_id in 33c0000.pinctrl 3370000.codec; do
+      audio_dev=/sys/bus/platform/devices/$audio_id
+      [ ! -L "$audio_dev/driver" ] || continue
+      [ "$(cat "$audio_dev/waiting_for_supplier" 2>/dev/null)" = "0" ] || continue
+      echo "$audio_id" 2>/dev/null > /sys/bus/platform/drivers_probe || continue
+      # drivers_probe 写入成功也可能只是延迟探测，需核实实际绑定关系。
+      [ ! -L "$audio_dev/driver" ] || logk "audio reprobe bound $audio_id"
+    done
     sleep 0.2
     swait=$((swait + 1))
   done
+  [ -e /dev/snd/controlC0 ] || logk "WCD938x sound card unavailable after audio reprobe"
+  # 只有完整线刷包的板级树提供每颗功放的系数选择信息。独立于传感器启动。
+  if [ -e /sys/bus/i2c/drivers/cs35l41/3-0040/of_node/cirrus,subsystem-id ]; then
+    (prepare_speakers && logk "CS35L41 protection calibrated on all eight amps" ||
+      logk "CS35L41 calibration incomplete") &
+  fi
   chmod 0666 /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
   setprop ctl.start micharge-hal-1-0 2>/dev/null || true
 ) &
@@ -314,70 +425,5 @@ if [ -f /debug_ramdisk/nt36523_ts.ko ]; then
   insmod /debug_ramdisk/nt36523_ts.ko 2>/dev/kmsg && logk "loaded nt36523_ts.ko touchscreen module" || logk "insmod nt36523_ts.ko failed"
 fi
 
-# 2. 等待 /data 挂载完成（通常在 late-fs ~10s）
-i=0
-while [ $i -lt 8 ]; do
-  [ -d /data/system ] && break
-  sleep 1
-  i=$((i + 1))
-done
-
-/debug_ramdisk/resetprop ro.adb.secure 0 2>/dev/null || true
-/debug_ramdisk/resetprop ro.debuggable 1 2>/dev/null || true
-/debug_ramdisk/resetprop service.adb.root 1 2>/dev/null || true
-/debug_ramdisk/resetprop persist.sys.usb.config adb 2>/dev/null || true
-/debug_ramdisk/resetprop sys.usb.config adb 2>/dev/null || true
-/debug_ramdisk/resetprop sys.usb.state adb 2>/dev/null || true
-/debug_ramdisk/resetprop sys.usb.configfs 1 2>/dev/null || true
-/debug_ramdisk/resetprop sys.usb.controller a600000.dwc3 2>/dev/null || true
-setprop ctl.stop adbd 2>/dev/null || true
-
-mkdir -p /config /dev/usb-ffs /dev/usb-ffs/adb /dev/usb-ffs/mtp
-mount -t configfs none /config 2>/dev/null || true
-G=/config/usb_gadget/g1
-
-# 清理所有未就绪的非 ffs.adb 符号链接（仅当 MtpService 打开 /dev/usb-ffs/mtp/ep1 时放行 f2 -> ffs.mtp），确保 UDC 始终能成功绑定
-clean_and_link_adb() {
-  mkdir -p "$G/strings/0x409" "$G/configs/b.1/strings/0x409" "$G/functions/ffs.adb" "$G/functions/ffs.mtp" 2>/dev/null || true
-  echo 0x18d1 > "$G/idVendor" 2>/dev/null || true
-  echo 0x4ee7 > "$G/idProduct" 2>/dev/null || true
-  echo 0x0200 > "$G/bcdUSB" 2>/dev/null || true
-  dev_serial=$(sed -n 's/.*androidboot\.serialno=\([^ ]*\).*/\1/p' /proc/cmdline 2>/dev/null | head -n 1)
-  [ -z "$dev_serial" ] && dev_serial=$(getprop ro.boot.serialno 2>/dev/null)
-  [ -z "$dev_serial" ] && dev_serial="elish-618"
-  echo "$dev_serial" > "$G/strings/0x409/serialnumber" 2>/dev/null || true
-  echo "Xiaomi" > "$G/strings/0x409/manufacturer" 2>/dev/null || true
-  echo "Pad5Pro-Linux-6.18.32" > "$G/strings/0x409/product" 2>/dev/null || true
-  echo "adb" > "$G/configs/b.1/strings/0x409/configuration" 2>/dev/null || true
-  echo 500 > "$G/configs/b.1/MaxPower" 2>/dev/null || true
-
-  need_relink=0
-  for entry in "$G/configs/b.1/"*; do
-    if [ -L "$entry" ]; then
-      bname=$(basename "$entry")
-      if [ "$bname" = "f2" ] && [ -e /dev/usb-ffs/mtp/ep1 ]; then
-        continue
-      fi
-      if [ "$bname" != "f1" ]; then
-        rm -f "$entry" 2>/dev/null || true
-        need_relink=1
-      fi
-    fi
-  done
-  if [ ! -L "$G/configs/b.1/f1" ] || [ "$need_relink" -eq 1 ]; then
-    echo "" > "$G/UDC" 2>/dev/null || true
-    for entry in "$G/configs/b.1/"*; do
-      [ -L "$entry" ] && rm -f "$entry" 2>/dev/null || true
-    done
-    ln -s "$G/functions/ffs.adb" "$G/configs/b.1/f1" 2>/dev/kmsg || true
-    if [ -e /dev/usb-ffs/mtp/ep1 ]; then
-      ln -s "$G/functions/ffs.mtp" "$G/configs/b.1/f2" 2>/dev/kmsg || true
-    fi
-  fi
-}
-
-clean_and_link_adb
-mount -t functionfs adb /dev/usb-ffs/adb -o uid=2000,gid=2000 2>/dev/null || true
-mount -t functionfs mtp /dev/usb-ffs/mtp -o rmode=0770,fmode=0660,uid=1024,gid=1024,no_disconnect=1 2>/dev/null || true
-
+# 原生 adbd 随 APEX 启动。此脚本只负责系统服务调优，不改写 USB 开关。
 . /debug_ramdisk/elish618_adb_guardian.sh

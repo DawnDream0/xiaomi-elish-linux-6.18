@@ -12,7 +12,6 @@ import android.system.Os;
 import android.util.Log;
 import android.view.Surface;
 
-import java.lang.reflect.Method;
 import java.util.List;
 
 /**
@@ -22,24 +21,12 @@ public final class ElishFaceService extends Binder {
     private final FaceTemplateStore mStore;
     private final FaceSessionController mController;
 
-    public static void main(String[] args) {
-        try {
-            if (Os.getuid() == 0) {
-                try {
-                    Object libcoreOs = Class.forName("libcore.io.Libcore").getField("os").get(null);
-                    Method setgroups = libcoreOs.getClass().getMethod("setgroups", int[].class);
-                    setgroups.invoke(libcoreOs, (Object) new int[]{1000, 1003, 1004, 1006});
-                } catch (Throwable ignored) {
-                }
-                Os.setgid(1000);
-                Os.setuid(1000);
-            }
-        } catch (Throwable t) {
-            Log.w(FaceProtocol.TAG, "UID switch warning: " + t.getMessage());
-        }
+    private final android.os.Handler mMain = new android.os.Handler(Looper.myLooper());
 
+    public static void main(String[] args) {
+        // init 已以 system 身份启动服务，进程内不再切换用户。
         Log.i(FaceProtocol.TAG, "Starting ElishFaceService uid=" + Os.getuid());
-        Looper.prepareMainLooper();
+        Looper.prepare();
         try {
             Class<?> atClass = Class.forName("android.app.ActivityThread");
             Object at = atClass.getMethod("systemMain").invoke(null);
@@ -74,7 +61,7 @@ public final class ElishFaceService extends Binder {
         if (mStore.syncSettings() || attempt >= 15) {
             return;
         }
-        new android.os.Handler(Looper.getMainLooper()).postDelayed(
+        mMain.postDelayed(
                 () -> scheduleSettingsSync(attempt + 1), 1500L);
     }
 
@@ -83,6 +70,10 @@ public final class ElishFaceService extends Binder {
         if (code == INTERFACE_TRANSACTION) {
             if (reply != null) reply.writeString(FaceProtocol.SERVICE_DESCRIPTOR);
             return true;
+        }
+        // 设置与锁屏共用 system UID。包名由调用方传入，不能用来授权录入或移除。
+        if (Binder.getCallingUid() != android.os.Process.SYSTEM_UID) {
+            throw new SecurityException("Face service requires system UID");
         }
         switch (code) {
             case FaceProtocol.CODE_PRE_INIT_AUTHEN: {
@@ -99,6 +90,7 @@ public final class ElishFaceService extends Binder {
                 data.readStrongBinder();
                 data.readLong();
                 int userId = data.readInt();
+                if (userId != 0) throw new SecurityException("Owner profile only");
                 IBinder receiver = data.readStrongBinder();
                 data.readInt();
                 String pkg = data.readString();
@@ -123,6 +115,7 @@ public final class ElishFaceService extends Binder {
                 data.readStrongBinder();
                 data.createByteArray();
                 int groupId = data.readInt();
+                if (groupId != 0) throw new SecurityException("Owner profile only");
                 IBinder receiver = data.readStrongBinder();
                 data.readInt();
                 String pkg = data.readString();

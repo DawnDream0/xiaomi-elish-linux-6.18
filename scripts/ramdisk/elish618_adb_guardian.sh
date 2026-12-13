@@ -1,86 +1,17 @@
 #!/system/bin/sh
-# 直接通过 ELF DT_RUNPATH (/debug_ramdisk:/system/lib64) 启动 adbd_elish；
-# 当 apexd 与 derive_classpath 就绪后通过 nsenter -t 1 -m 进入完整 41-APEX 运行时挂载命名空间，并注入 BOOTCLASSPATH 使 input/wm/pm/uiautomator 开箱可用
-APEX_NS_SWITCHED=0
-CLASSPATH_LOADED=0
+# 保留显示、供电和无线联网任务，不再启动或重启第二个 ADB 进程。
 SF_LOCKED=0
 BOOT_TUNED=0
 WLAN_WAS_UP=0
 WIFI_PS_TICK=0
 SCREEN_PERF_STATE="active"
-load_runtime_classpath() {
-  if [ -s /data/system/environ/classpath ]; then
-    eval "$(sed -nE 's/^[[:space:]]*export[[:space:]]+([^[:space:]]+)[[:space:]]+(.*)$/export \1="\2"/p' /data/system/environ/classpath)" 2>/dev/null || true
-  fi
-  if [ -z "$BOOTCLASSPATH" ]; then
-    zpid=$(pidof zygote64 2>/dev/null | awk '{print $1}')
-    if [ -n "$zpid" ] && [ -r "/proc/$zpid/environ" ]; then
-      eval "$(tr '\0' '\n' < "/proc/$zpid/environ" | grep -E '^(BOOTCLASSPATH|DEX2OATBOOTCLASSPATH|SYSTEMSERVERCLASSPATH|STANDALONE_SYSTEMSERVER_JARS)=' | sed 's/^/export /')" 2>/dev/null || true
-    fi
-  fi
-  [ -n "$BOOTCLASSPATH" ] && CLASSPATH_LOADED=1
-}
-launch_adbd() {
-  unset LD_LIBRARY_PATH
-  if [ "$(getprop apexd.status 2>/dev/null)" = "ready" ] && [ -x /system/bin/nsenter ]; then
-    load_runtime_classpath
-    /system/bin/nsenter -t 1 -m -- /debug_ramdisk/adbd_elish --root_seclabel=u:r:magisk:s0 >/dev/kmsg 2>&1 &
-    ADBD_PID=$!
-    APEX_NS_SWITCHED=1
-  else
-    /debug_ramdisk/adbd_elish --root_seclabel=u:r:magisk:s0 >/dev/kmsg 2>&1 &
-    ADBD_PID=$!
-  fi
-  sleep 0.2
-  if ! kill -0 "$ADBD_PID" 2>/dev/null; then
-    logk "DT_RUNPATH launch exited, falling back to LD_LIBRARY_PATH"
-    LD_LIBRARY_PATH=/debug_ramdisk:/system/lib64 /debug_ramdisk/adbd_elish --root_seclabel=u:r:magisk:s0 >/dev/kmsg 2>&1 &
-    ADBD_PID=$!
-  fi
-  logk "adbd_elish pid=$ADBD_PID apex_ns=$APEX_NS_SWITCHED cp=$CLASSPATH_LOADED"
-}
 
-EXISTING_ADBD=$(pidof adbd_elish 2>/dev/null | awk '{print $1}')
-if [ -n "$EXISTING_ADBD" ] && kill -0 "$EXISTING_ADBD" 2>/dev/null; then
-  ADBD_PID="$EXISTING_ADBD"
-  logk "adopted early-init adbd_elish pid=$ADBD_PID"
-else
-  launch_adbd
-fi
-
-UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
-i=0
-while [ $i -lt 50 ]; do
-  if [ -e /dev/usb-ffs/adb/ep1 ] && [ -n "$UDC" ]; then
-    echo "$UDC" > "$G/UDC" 2>/dev/null || true
-    if [ "$(cat "$G/UDC" 2>/dev/null)" = "$UDC" ]; then
-      logk "UDC=$UDC BOUND SUCCESSFULLY at iter=$i!"
-      break
-    fi
-  fi
-  sleep 0.1
-  i=$((i + 1))
-done
-
-# 1 秒级持久 ADB + UDC 守护循环：拦截 UsbDeviceManager / UsbGadget 切模式导致的断连，并在 APEX 就绪后平滑切入默认挂载命名空间
+# 息屏后降低常驻轮询频率，亮屏的性能切换由 Composer3 同步完成。
 while true; do
-  sleep 1
-  if [ "$(getprop init.svc.adbd 2>/dev/null)" = "running" ]; then
-    setprop ctl.stop adbd 2>/dev/null || true
-  fi
-  if [ "$APEX_NS_SWITCHED" -eq 0 ] && [ "$(getprop apexd.status 2>/dev/null)" = "ready" ]; then
-    logk "apexd.status=ready detected, switching adbd_elish into pid 1 runtime mount namespace"
-    kill "$ADBD_PID" 2>/dev/null || true
-    wait "$ADBD_PID" 2>/dev/null || true
-  elif [ "$CLASSPATH_LOADED" -eq 0 ] && [ -s /data/system/environ/classpath ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
-    logk "runtime BOOTCLASSPATH ready, refreshing adbd_elish environment"
-    kill "$ADBD_PID" 2>/dev/null || true
-    wait "$ADBD_PID" 2>/dev/null || true
-  fi
-  if ! kill -0 "$ADBD_PID" 2>/dev/null; then
-    /debug_ramdisk/resetprop ro.adb.secure 0 2>/dev/null || true
-    launch_adbd
-    sleep 0.3
+  if [ "$SCREEN_PERF_STATE" = idle ]; then
+    sleep 4
+  else
+    sleep 1
   fi
   if [ "$SF_LOCKED" -eq 0 ] && [ "$(getprop init.svc.surfaceflinger 2>/dev/null)" = "running" ]; then
     /system/bin/service call SurfaceFlinger 1035 i32 0 >/dev/null 2>&1 && SF_LOCKED=1 || true
@@ -96,7 +27,7 @@ while true; do
     /system/bin/nsenter -t 1 -m -- /system/bin/cmd settings put system accelerometer_rotation 1 2>/dev/null || true
     /system/bin/nsenter -t 1 -m -- /system/bin/cmd settings put secure lock_screen_lock_after_timeout 0 2>/dev/null || true
     /system/bin/nsenter -t 1 -m -- /system/bin/cmd settings put system deviceLevelList "v:1,c:3,g:3" 2>/dev/null || true
-    # 首次初始化设为澎湃均衡桌面弹簧动画 (1 = 均衡，根除极速 150ms 提前结束暴露纯白 Pre Starting surface)、开启柔光玻璃材质与舒适亮度
+    # 仅在首次配置时写入默认动画、模糊和亮度设置。
     if [ ! -f /data/system/.elish618_anim_init_v7 ]; then
       /system/bin/nsenter -t 1 -m -- /system/bin/cmd settings put system miui_home_animation_rate 1 2>/dev/null || true
       /system/bin/nsenter -t 1 -m -- /system/bin/cmd settings put system background_blur_enable 1 2>/dev/null || true
@@ -131,7 +62,9 @@ while true; do
       echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
       echo 65536 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
       echo 300 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
-      apply_perf_floors active
+      if [ "$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)" = 0 ]; then
+        apply_perf_floors active
+      fi
       chmod 0666 /dev/media* /dev/video* /dev/v4l-subdev* /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
     ) &
     if [ ! -f /data/system/.elish618_stayon_clean_v1 ]; then
@@ -160,7 +93,7 @@ while true; do
     echo cubic > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
     tune_wifi_netdev wlan0
     tune_wifi_netdev p2p0
-    # 仅在初始化向导完成且屏幕熄灭空闲后才执行后台 AOT speed 编译，彻底消除开机向导与前台滑动时的 dex2oat 抢占卡顿
+    # 首次设置完成并息屏后再编译，减少与前台应用争用 CPU。
     (
       while true; do
         sleep 15
@@ -170,7 +103,8 @@ while true; do
           break
         fi
       done
-      if ! /system/bin/nsenter -t 1 -m -- /system/bin/dumpsys package com.android.systemui 2>/dev/null | grep -q "status=speed"; then
+      # dumpsys 通过管道发送整份包信息，读取端必须消费完输出，不能提前关闭。
+      if ! /system/bin/nsenter -t 1 -m -- /system/bin/dumpsys package com.android.systemui | grep -F "status=speed" >/dev/null; then
         for pkg in com.android.systemui miui.systemui.plugin com.miui.home com.android.settings com.xiaomi.account com.miui.cloudservice com.miui.securitycenter com.miui.personalassistant com.xiaomi.mi_connect_service com.xiaomi.mirror com.xiaomi.market; do
           bl_now=$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)
           [ "$bl_now" = "0" ] && break
@@ -193,6 +127,7 @@ while true; do
       SCREEN_PERF_STATE="active"
     elif [ -n "$blp" ] && [ "$blp" != "0" ] && [ "$SCREEN_PERF_STATE" != "idle" ]; then
       apply_perf_floors idle
+      run_iw dev wlan0 set power_save on || true
       SCREEN_PERF_STATE="idle"
     fi
   fi
@@ -226,26 +161,5 @@ while true; do
         WLAN_WAS_UP=0
         ;;
     esac
-  fi
-  # 检查是否存在未就绪的非 f1 链接或 UDC 被解绑
-  rogue=0
-  for entry in "$G/configs/b.1/"*; do
-    if [ -L "$entry" ]; then
-      bname=$(basename "$entry")
-      if [ "$bname" = "f2" ] && [ -e /dev/usb-ffs/mtp/ep1 ]; then
-        continue
-      fi
-      if [ "$bname" != "f1" ]; then
-        rogue=1
-      fi
-    fi
-  done
-  cur=$(cat "$G/UDC" 2>/dev/null)
-  if [ "$rogue" -eq 1 ] || [ -z "$cur" ] || [ "$cur" = "none" ]; then
-    clean_and_link_adb
-    if [ -n "$UDC" ] && [ -e /dev/usb-ffs/adb/ep1 ]; then
-      echo "$UDC" > "$G/UDC" 2>/dev/null || true
-      logk "re-bound UDC=$UDC (rogue=$rogue)"
-    fi
   fi
 done

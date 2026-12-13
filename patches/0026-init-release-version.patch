@@ -1,0 +1,16 @@
+Subject: [PATCH] init: omit the build counter prefix in release images
+
+KBUILD_BUILD_VERSION=release 时只显示 release 标记。保留内核版本、
+SMP 与抢占模式、构建时间和模块 ABI，其他构建保持上游格式。
+
+--- a/init/Makefile
++++ b/init/Makefile
+@@ -34,7 +34,7 @@
+ 
+ # Maximum length of UTS_VERSION is 64 chars
+ filechk_uts_version = \
+-	utsver=$$(echo '$(pound)'"$(build-version)" $(smp-flag-y) $(preempt-flag-y) "$(build-timestamp)" | cut -b -64); \
++	utsver=$$(echo '$(if $(filter release,$(KBUILD_BUILD_VERSION)),,$(pound))'"$(build-version)" $(smp-flag-y) $(preempt-flag-y) "$(build-timestamp)" | cut -b -64); \
+ 	echo '$(pound)'define UTS_VERSION \""$${utsver}"\"
+ 
+ #

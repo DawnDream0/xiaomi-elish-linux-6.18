@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* K81A DDR8 原厂 KGSL 的默认总线档位为 3、8、11，单位 kB/s。
+ * A650 的 GMU 带宽表只有 off，改由 OPP 核心在切频和挂起时投票。
+ * 与 ABL 覆盖层共用，5、1 为 SM8250 MASTER_GRAPHICS_3D 和
+ * SLAVE_EBI_CH0，3 为 QCOM_ICC_TAG_ACTIVE_ONLY。
+ */
+&gpu {
+	interconnects = <&gem_noc 5 3 &mc_virt 1 3>;
+	interconnect-names = "gfx-mem";
+};
+
+&gpu_opp_table {
+	opp-305000000 { opp-peak-kBps = <1761718>; };
+	opp-400000000 { opp-peak-kBps = <6074218>; };
+	opp-441600000 { opp-peak-kBps = <6074218>; };
+	opp-490000000 { opp-peak-kBps = <6074218>; };
+	opp-525000000 { opp-peak-kBps = <6074218>; };
+	opp-587000000 { opp-peak-kBps = <10687500>; };
+	opp-670000000 { opp-peak-kBps = <10687500>; };
+};

@@ -7,6 +7,8 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
@@ -19,17 +21,14 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * 前置 OV8856 Camera2 采集管道：支持零拷贝双流（Settings 640x480 SurfaceView + YUV_420_888 分析流）
- * 以及零 GC 复用的亮度平面提取与节流分发。
- */
+/** Camera2 同时向设置页输出预览，并向识别线程提供 NV21 帧。 */
 final class FaceCameraPipeline {
     static final int CAM_WIDTH = 640;
     static final int CAM_HEIGHT = 480;
 
     interface Callback {
         void onPreviewConfigured(int seq);
-        void onLumaFrame(int seq, byte[] lumaY, int width, int height);
+        void onCameraFrame(int seq, byte[] nv21, int width, int height);
         void onCameraError(int seq);
     }
 
@@ -51,9 +50,8 @@ final class FaceCameraPipeline {
     private volatile boolean mFrameBusy;
     private volatile long mLastDispatchMs;
 
-    /* 固定复用采集缓冲，消除录入动画期间的 sticky GC 停顿 */
-    private byte[] mLumaScratch = new byte[CAM_WIDTH * CAM_HEIGHT];
-    private byte[] mRowScratch = new byte[CAM_WIDTH * 2];
+    // 识别线程取用缓冲区期间，采集线程丢弃新帧。
+    private final byte[] mNv21 = new byte[CAM_WIDTH * CAM_HEIGHT * 3 / 2];
 
     FaceCameraPipeline(Context context, Handler workerHandler, Callback callback) {
         mCameraManager = context.getSystemService(CameraManager.class);
@@ -113,17 +111,14 @@ final class FaceCameraPipeline {
                 }
                 final int w = img.getWidth();
                 final int h = img.getHeight();
-                if (!extractLumaIntoScratch(img, w, h)) {
-                    img.close();
-                    return;
-                }
+                copyNv21(img, w, h);
                 img.close();
                 img = null;
                 mFrameBusy = true;
                 mLastDispatchMs = now;
                 mWorkerHandler.post(() -> {
                     try {
-                        mCallback.onLumaFrame(seq, mLumaScratch, w, h);
+                        mCallback.onCameraFrame(seq, mNv21, w, h);
                     } finally {
                         mFrameBusy = false;
                     }
@@ -201,7 +196,9 @@ final class FaceCameraPipeline {
         outputs.add(mImageReader.getSurface());
 
         try {
-            mCameraDevice.createCaptureSession(outputs, new CameraCaptureSession.StateCallback() {
+            List<OutputConfiguration> targets = new ArrayList<>(outputs.size());
+            for (Surface surface : outputs) targets.add(new OutputConfiguration(surface));
+            CameraCaptureSession.StateCallback callback = new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession session) {
                     mWorkerHandler.post(() -> {
@@ -235,45 +232,35 @@ final class FaceCameraPipeline {
                         else mCallback.onCameraError(seq);
                     });
                 }
-            }, mCameraHandler);
+            };
+            mCameraDevice.createCaptureSession(new SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR, targets, mCameraHandler::post, callback));
         } catch (Throwable t) {
             if (useDual) configureSession(seq, previewSurface, false);
             else mCallback.onCameraError(seq);
         }
     }
 
-    private boolean extractLumaIntoScratch(Image img, int w, int h) {
-        Image.Plane[] planes = img.getPlanes();
-        if (planes == null || planes.length == 0) return false;
-        if (mLumaScratch.length < w * h) {
-            mLumaScratch = new byte[w * h];
-        }
-        Image.Plane yPlane = planes[0];
-        ByteBuffer buf = yPlane.getBuffer();
-        int rowStride = yPlane.getRowStride();
-        int pixStride = yPlane.getPixelStride();
-
-        if (pixStride == 1 && rowStride == w) {
-            buf.rewind();
-            buf.get(mLumaScratch, 0, w * h);
-            return true;
-        }
-        if (mRowScratch.length < rowStride) {
-            mRowScratch = new byte[rowStride];
-        }
-        for (int y = 0; y < h; y++) {
-            buf.position(y * rowStride);
-            int n = Math.min(rowStride, buf.remaining());
-            buf.get(mRowScratch, 0, n);
-            int dstOff = y * w;
-            if (pixStride == 1) {
-                System.arraycopy(mRowScratch, 0, mLumaScratch, dstOff, w);
-            } else {
-                for (int x = 0; x < w; x++) {
-                    mLumaScratch[dstOff + x] = mRowScratch[x * pixStride];
+    // Camera2 的 UV 平面可能交错也可能分离，末行不保证有填充字节。
+    private void copyNv21(Image image, int w, int h) {
+        Image.Plane[] planes = image.getPlanes();
+        for (int i = 0; i < 3; i++) {
+            Image.Plane plane = planes[i];
+            ByteBuffer src = plane.getBuffer();
+            int base = src.position();
+            int step = plane.getPixelStride();
+            int rows = i == 0 ? h : h / 2;
+            for (int row = 0; row < rows; row++) {
+                int start = base + row * plane.getRowStride();
+                if (i == 0) {
+                    src.position(start);
+                    src.get(mNv21, row * w, w);
+                } else {
+                    int dst = w * h + row * w + (2 - i);
+                    for (int x = 0; x < w / 2; x++)
+                        mNv21[dst + 2 * x] = src.get(start + x * step);
                 }
             }
         }
-        return true;
     }
 }

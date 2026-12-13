@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/plugin/;
+
+#include "../../../arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-refgen.dtsi"
+
+/* 仅临时引导仍在使用旧 vendor_boot，两款面板沿用同名符号。 */
+&touchscreen {
+	panel = <&display_panel>;
+};

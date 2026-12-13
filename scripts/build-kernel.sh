@@ -4,9 +4,21 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_NAME="${IMAGE_NAME:-elish-kernel-builder:arm64}"
-VOLUME_NAME="${VOLUME_NAME:-elish-6.18.32-work}"
+# 旧卷有已应用 0010 的标记，但键盘 Makefile 可能只剩 Pogo 键盘一行。
+VOLUME_NAME="${VOLUME_NAME:-elish-6.18.32}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 8)}"
 KERNEL_VER="6.18.32"
+SIGNING_ARGS=()
+
+if [ -n "${ELISH_MODULE_SIGNING_KEY:-}" ]; then
+  if [ ! -f "${ELISH_MODULE_SIGNING_KEY}" ] || [ ! -r "${ELISH_MODULE_SIGNING_KEY}" ]; then
+    echo '错误: ELISH_MODULE_SIGNING_KEY 必须指向可读取的 PEM 签名密钥。' >&2
+    exit 1
+  fi
+  KEY_PATH="$(cd "$(dirname "${ELISH_MODULE_SIGNING_KEY}")" && pwd -P)/$(basename "${ELISH_MODULE_SIGNING_KEY}")"
+  SIGNING_ARGS=(--mount "type=bind,src=${KEY_PATH},dst=/run/elish-module-signing.pem,readonly"
+                --env ELISH_SIGNING_KEY=/run/elish-module-signing.pem)
+fi
 
 mkdir -p "${ROOT_DIR}/dist" "${ROOT_DIR}/dist/dtbs" "${ROOT_DIR}/build"
 
@@ -21,36 +33,47 @@ if [ ! -d "${ROOT_DIR}/firmware/qcom" ] || [ ! -d "${ROOT_DIR}/firmware/novatek"
 fi
 
 docker run --rm \
+  ${SIGNING_ARGS[@]+"${SIGNING_ARGS[@]}"} \
   -v "${VOLUME_NAME}:/work" \
   -v "${ROOT_DIR}/build:/host-build" \
   -v "${ROOT_DIR}/config:/host-config:ro" \
+  -v "${ROOT_DIR}/src/kernel:/elish-kernel:ro" \
   -v "${ROOT_DIR}/patches:/host-patches:ro" \
   -v "${ROOT_DIR}/firmware:/src/firmware:ro" \
   -v "${ROOT_DIR}/src/ashmem_elish:/src/ashmem_elish:ro" \
+  -v "${ROOT_DIR}/src/dual_fuel_gauge:/src/dual_fuel_gauge:ro" \
+  -v "${ROOT_DIR}/src/qtee:/src/qtee:ro" \
   -v "${ROOT_DIR}/dist:/host-dist" \
   "${IMAGE_NAME}" bash -c "
 set -euo pipefail
 SRC=/work/linux-${KERNEL_VER}
+export KBUILD_BUILD_VERSION=release KBUILD_BUILD_USER=elish KBUILD_BUILD_HOST=release
 OUT=/work/out-${KERNEL_VER}
 MOD_STAGE=/work/modules-stage
 TARBALL=/host-build/linux-${KERNEL_VER}.tar.xz
 
 mkdir -p \"\${OUT}\" \"\${MOD_STAGE}\"
+# 从老工作卷迁移时，旧的触控补丁已改写多处源文件，保留原树并重新解包。
+if compgen -G \"\${SRC}/.applied_0003-input-touchscreen-*\" >/dev/null; then
+  mv -T \"\${SRC}\" \"\${SRC}-old-input\"
+fi
 if [ ! -d \"\${SRC}\" ]; then
   if [ ! -s \"\${TARBALL}\" ]; then
     echo '==> 正在从 kernel.org 下载 Linux ${KERNEL_VER} 源码包...'
     curl -fL \"https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VER}.tar.xz\" -o \"\${TARBALL}\"
   fi
   echo '==> 正在解压 Linux ${KERNEL_VER} 到区分大小写的 Docker 卷...'
-  tar -xf \"\${TARBALL}\" -C /work
+  mkdir -p \"\${SRC}\"
+  tar -xf \"\${TARBALL}\" --strip-components=1 -C \"\${SRC}\"
 fi
 cd \"\${SRC}\"
 
 echo '==> 检查并幂等应用 elish ${KERNEL_VER} 内核补丁...'
-for pf in /host-patches/0001-*.patch /host-patches/0003-*.patch /host-patches/0004-*.patch /host-patches/0005-*.patch /host-patches/0006-*.patch /host-patches/0007-*.patch /host-patches/0008-*.patch /host-patches/0009-*.patch /host-patches/0010-*.patch /host-patches/0011-*.patch; do
+for pf in /host-patches/0001-*.patch /host-patches/000[4-9]-*.patch /host-patches/001[01689]-*.patch /host-patches/002[0-6]-*.patch; do
   if [ -f \"\${pf}\" ]; then
     stamp=\".applied_\$(basename \"\${pf}\")\"
-    if [ -f \"\${stamp}\" ] || patch -p1 -R --dry-run -s < \"\${pf}\" >/dev/null 2>&1; then
+    # 反向预检须固定方向，不能让 patch 自动切回正向并把未应用项误判为已应用。
+    if [ -f \"\${stamp}\" ] || patch -p1 -R --force --dry-run -s < \"\${pf}\" >/dev/null 2>&1; then
       touch \"\${stamp}\"
       echo \"  [已应用] \$(basename \"\${pf}\")\"
     else
@@ -61,12 +84,31 @@ for pf in /host-patches/0001-*.patch /host-patches/0003-*.patch /host-patches/00
   fi
 done
 
+# 显示与触控直接使用工程中的完整驱动，旧卷的补丁标记不能参与此目录的构建。
+cp -a /elish-kernel/. ./
+
+if ! grep -Eq 'CONFIG_KEYBOARD_GPIO[)][[:space:]]*[+]=[[:space:]]*gpio_keys[.]o' drivers/input/keyboard/Makefile; then
+  echo '错误: 工作卷的键盘 Makefile 缺少 gpio_keys.o，请使用默认卷或指定新的 VOLUME_NAME。' >&2
+  exit 1
+fi
+
 echo '==> 生成基础 arm64 defconfig 并合并 elish 配置片段...'
 make O=\"\${OUT}\" ARCH=arm64 defconfig
 ./scripts/kconfig/merge_config.sh -m -O \"\${OUT}\" \"\${OUT}/.config\" /host-config/elish-6.18.32-android.fragment
+./scripts/config --file \"\${OUT}/.config\" --set-str MODULE_SIG_KEY \"\${ELISH_SIGNING_KEY:-certs/signing_key.pem}\"
 make O=\"\${OUT}\" ARCH=arm64 olddefconfig
 
 echo '==> 校验关键配置项...'
+if ! grep -q '^CONFIG_QFMT_V2=y$' \"\${OUT}/.config\"; then
+  echo '错误: userdata 挂载需要内建的 V2 配额格式驱动。' >&2
+  exit 1
+fi
+for opt in USB_XHCI_PLATFORM USB_STORAGE USB_UAS BLK_DEV_SD VFAT_FS EXFAT_FS NLS_UTF8; do
+  if ! grep -qx \"CONFIG_\${opt}=y\" \"\${OUT}/.config\"; then
+    echo \"错误: OTG 存储缺少内建的 CONFIG_\${opt}。\" >&2
+    exit 1
+  fi
+done
 grep -E '^(CONFIG_LOCALVERSION|CONFIG_ARM64_VA_BITS|CONFIG_QCOM_TZMEM_MODE_|CONFIG_QCOM_QSEECOM|CONFIG_DRM_MSM=|CONFIG_ANDROID_BINDER_IPC|CONFIG_LRU_GEN|CONFIG_DRM_PANEL_NOVATEK_NT36523|CONFIG_BACKLIGHT_KTZ8866|CONFIG_BATTERY_BQ27XXX_I2C|CONFIG_SCSI_UFS_QCOM|CONFIG_ATH11K_PCI|CONFIG_BT_HCIUART_QCA|CONFIG_ZRAM|CONFIG_EROFS_FS|CONFIG_F2FS_FS|CONFIG_DEFAULT_BBR|CONFIG_PSTORE_CONSOLE|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_SHA256)=' \"\${OUT}/.config\" | sort
 
 if ! { grep -q '^CONFIG_MODULE_SIG=y$' \"\${OUT}/.config\" && grep -q '^CONFIG_MODULE_SIG_FORCE=y$' \"\${OUT}/.config\" &&
@@ -75,16 +117,49 @@ if ! { grep -q '^CONFIG_MODULE_SIG=y$' \"\${OUT}/.config\" && grep -q '^CONFIG_M
   exit 1
 fi
 
-# 每次构建重新生成签名密钥，公钥证书随 Image 编译；构建退出时清理私钥。
+# 默认使用内核生成的一次性密钥。指定的外部 PEM 只读挂载，清理逻辑只处理构建目录。
+SIGNING_KEY=\"\${ELISH_SIGNING_KEY:-\${OUT}/certs/signing_key.pem}\"
 wipe_signing_key() {
   shred -u \"\${OUT}/certs/signing_key.pem\" 2>/dev/null || rm -f \"\${OUT}/certs/signing_key.pem\"
 }
-trap wipe_signing_key EXIT
-rm -f \"\${OUT}/certs/signing_key.pem\" \"\${OUT}/certs/signing_key.x509\" \"\${OUT}/certs/x509_certificate_list\"
+if [ -z \"\${ELISH_SIGNING_KEY:-}\" ]; then
+  trap wipe_signing_key EXIT
+  wipe_signing_key
+fi
+rm -f \"\${OUT}/certs/signing_key.x509\" \"\${OUT}/certs/x509_certificate_list\"
+
+# 工作卷可能被多个 checkout 复用，固件文件的时间戳无法标识其实际内容。
+BUILTIN_FIRMWARE=\$(sed -n 's/^CONFIG_EXTRA_FIRMWARE=\"\(.*\)\"$/\1/p' \"\${OUT}/.config\")
+version=\$(od -An -j4 -N4 -tu4 /src/firmware/qcom/a650_sqe.fw)
+if (( (version & 4095) < 149 )); then
+  echo '错误: Adreno A650 SQE 固件低于 0x095，Vulkan 无法初始化。' >&2
+  exit 1
+fi
+for firmware in \${BUILTIN_FIRMWARE}; do
+  rm -f \"\${OUT}/drivers/base/firmware_loader/builtin/\${firmware}.gen.o\"
+done
 
 echo '==> 开始编译 Image / Image.gz / elish DTB / modules (jobs=${JOBS})...'
 make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 Image Image.gz modules
-make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 DTC_FLAGS=\"-@\" qcom/sm8250-xiaomi-elish-boe.dtb qcom/sm8250-xiaomi-elish-csot.dtb
+# 只给两块板追加符号表，保留 Kbuild 对复用总线的地址检查规则。
+make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 DTC_FLAGS_sm8250-xiaomi-elish-boe=-@ DTC_FLAGS_sm8250-xiaomi-elish-csot=-@ qcom/sm8250-xiaomi-elish-boe.dtb qcom/sm8250-xiaomi-elish-csot.dtb
+
+# 旧版 0010 曾覆盖键盘 Makefile，只查 .config 无法发现驱动没有参与链接。
+for driver in input/keyboard/gpio_keys input/keyboard/elish_pogo_kb_mon power/supply/elish_chargepump_mon power/supply/elish_idtp9418_mon; do
+  if ! grep -Fxq \"kernel/drivers/\${driver}.ko\" \"\${OUT}/modules.builtin\"; then
+    echo \"错误: 内核缺少 \${driver}，请核对 0010 补丁或用新的 VOLUME_NAME 重新构建。\" >&2
+    exit 1
+  fi
+done
+
+perl -0777 -e '
+  my \$image = <>;
+  for my \$name (@ARGV) {
+    open(my \$file, \"<\", \"/src/firmware/\$name\") or die \$!;
+    my \$data = <\$file>;
+    die \"missing firmware: \$name\" if !length(\$data) || index(\$image, \$data) < 0;
+  }
+' \"\${OUT}/arch/arm64/boot/Image\" \${BUILTIN_FIRMWARE}
 
 echo '==> 安装内核模块并打包...'
 rm -rf \"\${MOD_STAGE}\"/*
@@ -93,15 +168,25 @@ make O=\"\${OUT}\" ARCH=arm64 INSTALL_MOD_PATH=\"\${MOD_STAGE}\" INSTALL_MOD_STR
 KREL=\$(make -s O=\"\${OUT}\" ARCH=arm64 kernelrelease)
 echo \"KERNELRELEASE=\${KREL}\"
 
-echo '==> 编译 Android /dev/ashmem 兼容模块 (ashmem_linux.ko)...'
-rm -rf /work/ashmem-build && mkdir -p /work/ashmem-build
-cp /src/ashmem_elish/Makefile /src/ashmem_elish/ashmem_linux.c /work/ashmem-build/
-make -j${JOBS} -C \"\${SRC}\" O=\"\${OUT}\" ARCH=arm64 M=/work/ashmem-build modules
-\${CROSS_COMPILE:-aarch64-linux-gnu-}strip --strip-debug /work/ashmem-build/ashmem_linux.ko 2>/dev/null || llvm-strip --strip-debug /work/ashmem-build/ashmem_linux.ko
+echo '==> 编译 ashmem 和双电量计模块...'
 # 外部模块必须在 strip 完成后签名，使用本次 Image 对应的密钥。
-\"\${OUT}/scripts/sign-file\" sha256 \"\${OUT}/certs/signing_key.pem\" \"\${OUT}/certs/signing_key.x509\" /work/ashmem-build/ashmem_linux.ko
-wipe_signing_key
-trap - EXIT
+build_external_module() {
+  local dir=/work/\$1-build
+  local module=\$dir/\$2.ko
+  mkdir -p \"\$dir\"
+  cp /src/\$1/Makefile /src/\$1/\$2.c \"\$dir/\"
+  make -j${JOBS} -C \"\${SRC}\" O=\"\${OUT}\" ARCH=arm64 M=\"\$dir\" KCFLAGS=-Werror modules
+  \${CROSS_COMPILE:-aarch64-linux-gnu-}strip --strip-debug \"\$module\" 2>/dev/null || llvm-strip --strip-debug \"\$module\"
+  \"\${OUT}/scripts/sign-file\" sha256 \"\${SIGNING_KEY}\" \"\${OUT}/certs/signing_key.x509\" \"\$module\"
+}
+build_external_module ashmem_elish ashmem_linux
+build_external_module dual_fuel_gauge elish_dual_fg
+# 原厂 5.2 固件使用旧版注册协议。保持系统其余 SCM 客户端的内存配置不变。
+bash /src/qtee/build.sh \"\${SRC}\" \"\${OUT}\" \"\${SIGNING_KEY}\" /work
+if [ -z \"\${ELISH_SIGNING_KEY:-}\" ]; then
+  wipe_signing_key
+  trap - EXIT
+fi
 
 echo '==> 校验待交付模块的签名尾标...'
 staged_modules=(
@@ -111,7 +196,9 @@ staged_modules=(
   \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/venus/venus-core.ko\"
   \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/venus/venus-dec.ko\"
   \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/venus/venus-enc.ko\"
-  /work/ashmem-build/ashmem_linux.ko
+  /work/ashmem_elish-build/ashmem_linux.ko
+  /work/dual_fuel_gauge-build/elish_dual_fg.ko
+  /work/qcomtee.ko
 )
 for module in \"\${staged_modules[@]}\"; do
   if [ ! -f \"\${module}\" ] || ! tail -c 28 \"\${module}\" | cmp -s - <(printf '%s\n' '~Module signature appended~'); then

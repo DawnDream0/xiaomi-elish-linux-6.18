@@ -1,0 +1,19 @@
+Subject: [PATCH] cgroup: 同步 Android 17 对任务调度权限的检查
+
+Android 的 system_server 通过 libprocessgroup 为其他应用分配前后台
+CPU 组。使用目标用户命名空间的 CAP_SYS_NICE 判定，保留文件权限和
+原有 UID 检查。对应 android17-6.18 的 kernel/cgroup/cgroup-v1.c，
+blob 376784df6c89e5276cb635eb49581bf026b1fb9a。
+
+--- a/kernel/cgroup/cgroup-v1.c
++++ b/kernel/cgroup/cgroup-v1.c
+@@ -523,7 +523,8 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
+ 	tcred = get_task_cred(task);
+ 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
+ 	    !uid_eq(cred->euid, tcred->uid) &&
+-	    !uid_eq(cred->euid, tcred->suid))
++	    !uid_eq(cred->euid, tcred->suid) &&
++	    !ns_capable(tcred->user_ns, CAP_SYS_NICE))
+ 		ret = -EACCES;
+ 	put_cred(tcred);
+ 	if (ret)

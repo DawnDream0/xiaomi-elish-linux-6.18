@@ -25,6 +25,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "interface/adsp_listener.h"
 #include "iobuffer.h"
@@ -266,7 +269,7 @@ static int alloc_outbufs_out_type4(const struct hrpc_inner_type_def_interp4 *typ
 				size *= *(const uint32_t *) *inst_in;
 
 				(*curr_outbuf)->s = size;
-				(*curr_outbuf)->p = malloc(size);
+				(*curr_outbuf)->p = calloc(1, size);
 				if ((*curr_outbuf)->p == NULL)
 					return -1;
 
@@ -361,7 +364,10 @@ static struct fastrpc_io_buffer *alloc_outbufs4(const struct hrpc_method_def_int
 				size *= def->args[i].d;
 
 				curr_outbuf->s = size;
-				curr_outbuf->p = malloc(size);
+				/* FastRPC 按请求容量发送整个缓冲区。读取 hw_platform 等
+				 * 短文件时只填充前几个字节，尾部不能携带上次分配的数据。
+				 */
+				curr_outbuf->p = calloc(1, size);
 				if (curr_outbuf->p == NULL)
 					goto err;
 
@@ -389,7 +395,7 @@ static struct fastrpc_io_buffer *alloc_outbufs4(const struct hrpc_method_def_int
 						return NULL;
 				}
 
-				inner_outbuf->p = malloc(inner_outbuf->s);
+				inner_outbuf->p = calloc(1, inner_outbuf->s);
 				if (inner_outbuf->p == NULL)
 					return NULL;
 
@@ -401,7 +407,7 @@ static struct fastrpc_io_buffer *alloc_outbufs4(const struct hrpc_method_def_int
 
 	if (prim_out_size != 0) {
 		out[0].s = prim_out_size;
-		out[0].p = malloc(prim_out_size);
+		out[0].p = calloc(1, prim_out_size);
 		if (out[0].p == NULL)
 			goto err;
 	}
@@ -583,6 +589,16 @@ int run_fastrpc_listener(int fd,
 	if (ret) {
 		fprintf(stderr, "Could not initialize the listener: %u\n", ret);
 		return ret;
+	}
+
+	/* 设备节点出现时根域还没有注册监听器。等 DSP 确认 init2 之后，
+	 * 再通知启动脚本让传感器域接入。标志仅存在于本次引导的内存目录。
+	 */
+	if (getenv("ELISH_SDSP_ROOT")) {
+		int ready = open("/dev/elish618_hfs/sdsp_root_ready",
+				 O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+		if (ready >= 0)
+			close(ready);
 	}
 
 	while (!ret) {

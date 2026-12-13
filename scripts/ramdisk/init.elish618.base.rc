@@ -1,15 +1,27 @@
+# VINTF 必须在 init 事件启动 servicemanager 前覆盖，避免它缓存原厂 HAL 清单。
+# 离线充电期间只准备覆盖层，Composer3 等到转入系统时再从 early-fs 启动。
+on early-init && property:ro.bootmode=unknown
+    start elish618_composer3
+
+on early-init && property:ro.bootmode=normal
+    start elish618_composer3
+
 on early-init
     chmod 0666 /dev/dma_heap/system
     chmod 0666 /dev/dri/card0
     chmod 0666 /dev/dri/card1
     chmod 0666 /dev/dri/renderD128
-    chmod 0666 /sys/class/backlight/ktz8866-backlight/brightness
-    chmod 0666 /sys/class/backlight/ktz8866-backlight/bl_power
-    start elish618_composer3
+    # 两颗电量计可能随 I2C 控制器异步注册，先等待真实节点再加载双电芯模块。
+    wait /sys/class/power_supply/bq27z561-0/charge_now 2
+    wait /sys/class/power_supply/bq27z561-1/charge_now 2
     exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_early.sh
-    start elish618_watchdog
 
 on early-fs
+    # USB 大容量存储驱动按毫秒解析带 ms 的参数。UAS 不经过这条扫描路径。
+    write /sys/module/usb_storage/parameters/delay_use 200ms
+    # 在原厂服务启动前注册 QTEE。密钥和锁屏仍走已有服务，不迁移凭据。
+    insmod /debug_ramdisk/qcomtee.ko
+    # Android 管理自动待机，已配置的 USB 数据会话由 android0 持有唤醒源。
     chmod 0666 /dev/dma_heap/system
     chmod 0666 /dev/dri/card0
     chmod 0666 /dev/dri/card1
@@ -21,6 +33,10 @@ on early-fs
     start elish618_gatekeeper
     start elish618_allocator
     start elish618_composer3
+    start elish618_watchdog
+
+on early-fs && property:ro.elish618.magisk_base_path=*
+    export PATH ${ro.elish618.magisk_base_path}:/debug_ramdisk
 
 on post-fs
     chmod 0666 /dev/ashmem
@@ -61,6 +77,26 @@ on boot
 
 on shutdown
     write /config/usb_gadget/g1/UDC ""
+
+on property:sys.boot_completed=1
+    start elish618_touch_settings
+
+# 设备控制器切换到 xHCI 后，adbd 会重新打开 FunctionFS。只在此事件
+# 检查主机状态，正常连接电脑时脚本直接退出。
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb && property:sys.usb.configfs=1 && property:sys.boot_completed=1
+    start elish618_otg
+
+service elish618_otg /system/bin/sh /debug_ramdisk/elish618_otg.sh
+    user root
+    group root
+    seclabel u:r:magisk:s0
+    disabled
+    oneshot
+
+# MSLg 首次解包后才有目标文件。让 CUPS 在本地解析 localhost，
+# 避免启动 Weston 前等待外部 DNS，导致 PC 客户端不断重启服务。
+on property:vendor.mslgrootfs.isready=1
+    mount none /system/etc/hosts /data/vendor/rootfs/etc/hosts bind
 
 service vendor.camera-provider-2-4 /system/bin/sh /debug_ramdisk/elish618_cam.sh
     override
@@ -118,8 +154,9 @@ service elish618_watchdog /system/bin/sh /debug_ramdisk/elish618_watchdog.sh
     seclabel u:r:magisk:s0
     oneshot
 
-service elish618_facesvc /system/bin/sh /debug_ramdisk/elish618_facesvc.sh
-    class late_start
-    user system
-    group system camera input graphics
+service elish618_touch_settings /system/bin/app_process /system/bin --nice-name=elish618_touch_settings ElishTouchSettings
+    user root
+    group root
+    setenv CLASSPATH /dev/elish618_ov/elish618_touch_settings.jar
     seclabel u:r:magisk:s0
+    disabled

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# 编译小米平板 5 Pro (elish) Linux 6.18.32 用户态 HAL 与 BPF 桥接组件（零外部临时目录依赖）
+# 在 build/ 下构建用户态服务和硬件接口。
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# 统一使用仓库相对路径，避免编译器把本机工作目录写入断言和日志。
+cd "$(dirname "$0")/.."
 
 resolve_ndk_dir() {
   if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
@@ -33,173 +34,162 @@ CLANGXX64="${BIN_DIR}/aarch64-linux-android35-clang++"
 CLANG32="${BIN_DIR}/armv7a-linux-androideabi35-clang"
 AR="${BIN_DIR}/llvm-ar"
 
-SYSROOT_LIBS="${ROOT_DIR}/build/android-sysroot"
-GFX_OUT="${ROOT_DIR}/build/graphics"
-AIDL_BUILD="${ROOT_DIR}/build/aidl-objs"
+SYSROOT_LIBS=build/android-sysroot
+GFX_OUT=build/graphics
+AIDL_BUILD=build/aidl-objs
 
 mkdir -p "${GFX_OUT}/lib64" "${GFX_OUT}/lib32" "${AIDL_BUILD}"
 
-echo "==> [1/6] 编译 AIDL C++ 静态支撑库 (Composer3 + Gatekeeper + Graphics Common)..."
+echo "==> AIDL 静态库"
 if [ ! -f "${AIDL_BUILD}/libelish618_aidl.a" ] || [ "${FORCE_AIDL:-0}" = "1" ]; then
   AIDL_SRCS=()
   while IFS= read -r -d '' cpp_file; do
     AIDL_SRCS+=("${cpp_file}")
-  done < <(find "${ROOT_DIR}/src/aidl/cpp" -name "*.cpp" -print0)
+  done < <(find src/aidl/cpp -name "*.cpp" -print0)
 
   rm -f "${AIDL_BUILD}"/*.o "${AIDL_BUILD}/libelish618_aidl.a"
   idx=0
   for src in "${AIDL_SRCS[@]}"; do
     idx=$((idx + 1))
     "${CLANGXX64}" -std=c++20 -O2 -fPIC \
-      -I"${ROOT_DIR}/src/aidl/include" \
+      -Isrc/aidl/include \
       -c "${src}" -o "${AIDL_BUILD}/aidl_${idx}.o"
   done
   "${AR}" rcs "${AIDL_BUILD}/libelish618_aidl.a" "${AIDL_BUILD}"/aidl_*.o
 fi
 
-echo "==> [2/6] 编译 AIMapper V5 (mapper.elish618.so 64-bit & 32-bit) 与 GLESv2/v3 属性兼容层..."
-"${CLANG64}" -O2 -fPIC -shared \
-  -Wl,-soname,mapper.elish618.so \
-  "${ROOT_DIR}/src/elish618_mapper.c" \
-  -llog -ldl -lc \
-  -o "${GFX_OUT}/lib64/mapper.elish618.so"
+echo "==> 图形映射、音频 HAL 和 GLES 兼容层"
+# Mapper 与音频 HAL 同时供 32 位和 64 位进程使用。
+for abi in lib64 lib32; do
+  if [[ $abi == lib64 ]]; then
+    cc="$CLANG64"
+  else
+    cc="$CLANG32"
+  fi
+  "$cc" -O2 -fPIC -shared -Wl,-soname,mapper.elish618.so \
+    src/graphics/elish618_mapper.c \
+    -llog -ldl -lc -o "${GFX_OUT}/$abi/mapper.elish618.so"
+  "$cc" -O2 -fPIC -shared -Wall -Wextra -Werror \
+    -Isrc/audio -Wl,-soname,audio.primary.kona.so \
+    src/audio/*.c \
+    -llog -lm -ldl -lc -o "${GFX_OUT}/$abi/audio.primary.kona.so"
+done
 
-"${CLANG32}" -O2 -fPIC -shared \
-  -Wl,-soname,mapper.elish618.so \
-  "${ROOT_DIR}/src/elish618_mapper.c" \
-  -llog -ldl -lc \
-  -o "${GFX_OUT}/lib32/mapper.elish618.so"
-
-python3 "${ROOT_DIR}/scripts/gen-gles-trampolines.py" \
-  "${ROOT_DIR}/src/gles2_exports.txt" \
-  "${ROOT_DIR}/build/gles_trampolines.S" \
-  "${ROOT_DIR}/build/gles_symtab.inc"
+python3 scripts/gen-gles-trampolines.py \
+  src/graphics/gles2_exports.txt \
+  build/gles_trampolines.S \
+  build/gles_symtab.inc
 
 for soname in libGLESv2.so libGLESv3.so; do
   "${CLANG64}" -O2 -fPIC -shared -Wall -Wextra -Werror \
-    -I"${ROOT_DIR}/build" \
+    -I"build" \
     -Wl,-soname,"${soname}" \
-    "${ROOT_DIR}/src/elish618_gles_shim.c" \
-    "${ROOT_DIR}/build/gles_trampolines.S" \
+    src/graphics/elish618_gles_shim.c \
+    build/gles_trampolines.S \
     -llog -ldl -lc \
     -o "${GFX_OUT}/lib64/${soname}"
 done
 
-echo "==> [2.5/6] 编译主线 V4L2/MediaController Camera HAL3 (camera.qcom.so) 与系统相机兼容垫片 (libcameraopt_jni.so)..."
+echo "==> 相机 HAL 和 JNI 兼容层"
 "${CLANGXX64}" -std=c++20 -O2 -fPIC -shared -static-libstdc++ -Wall -Wextra -Werror \
-  -I"${ROOT_DIR}/src" \
-  -I"${ROOT_DIR}/src/include" \
-  -I"${ROOT_DIR}/src/camera" \
+  -I"src" \
+  -Isrc/include \
+  -Isrc/camera \
   -Wl,-soname,camera.qcom.so \
-  "${ROOT_DIR}/src/camera/"*.cpp \
+  src/camera/*.cpp \
   -L"${SYSROOT_LIBS}" \
   -lcamera_metadata -lcutils -llog -lm -ldl -lc \
   -o "${GFX_OUT}/lib64/camera.qcom.so"
 
 "${CLANG64}" -O2 -fPIC -shared -Wall -Wextra -Werror \
   -Wl,-soname,libcameraopt_jni.so \
-  "${ROOT_DIR}/src/elish618_cameraopt_shim.c" \
+  src/camera/elish618_cameraopt_shim.c \
   -llog -ldl -lc \
   -o "${GFX_OUT}/lib64/libcameraopt_jni.so"
 
-echo "==> [2.8/6] 编译主线 ALSA Audio Primary HAL (audio.primary.kona.so 64-bit & 32-bit)..."
-"${CLANG64}" -O2 -fPIC -shared -Wall -Wextra -Werror \
-  -I"${ROOT_DIR}/src/audio" \
-  -Wl,-soname,audio.primary.kona.so \
-  "${ROOT_DIR}/src/audio/"*.c \
-  -llog -lm -ldl -lc \
-  -o "${GFX_OUT}/lib64/audio.primary.kona.so"
-
-"${CLANG32}" -O2 -fPIC -shared -Wall -Wextra -Werror \
-  -I"${ROOT_DIR}/src/audio" \
-  -Wl,-soname,audio.primary.kona.so \
-  "${ROOT_DIR}/src/audio/"*.c \
-  -llog -lm -ldl -lc \
-  -o "${GFX_OUT}/lib32/audio.primary.kona.so"
-
-echo "==> [3/6] 编译 AIDL IAllocator V2 (elish618_allocator)..."
+echo "==> 图形缓冲区分配服务"
 "${CLANG64}" -O2 -fPIE -pie \
-  "${ROOT_DIR}/src/elish618_allocator.c" \
+  src/graphics/elish618_allocator.c \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -ldl -lc \
   -o "${GFX_OUT}/elish618_allocator"
 
-echo "==> [4/6] 编译 AIDL IComposer3 DRM/KMS 服务 (elish618_composer3)..."
+echo "==> Composer3 显示服务"
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ \
-  -I"${ROOT_DIR}/src" \
-  -I"${ROOT_DIR}/src/composer3" \
-  -I"${ROOT_DIR}/src/include" \
-  -I"${ROOT_DIR}/src/include/libdrm" \
-  -I"${ROOT_DIR}/src/aidl/include" \
-  "${ROOT_DIR}/src/composer3/"*.cpp \
+  -I"src" \
+  -Isrc/composer3 \
+  -Isrc/include \
+  -Isrc/include/libdrm \
+  -Isrc/aidl/include \
+  src/composer3/*.cpp \
   "${AIDL_BUILD}/libelish618_aidl.a" \
   "${SYSROOT_LIBS}/libdrm.a" \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -lm -ldl -lc \
   -o "${GFX_OUT}/elish618_composer3"
 
-echo "==> [5/6] 编译纯软 AIDL IGatekeeper V1 与 BPF GPU 统计映射..."
+echo "==> 软件 Gatekeeper 和 GPU 内存统计"
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ \
-  -I"${ROOT_DIR}/src/gatekeeper" \
-  -I"${ROOT_DIR}/src/aidl/include" \
-  "${ROOT_DIR}/src/gatekeeper/"*.cpp \
+  -Isrc/gatekeeper \
+  -Isrc/aidl/include \
+  src/gatekeeper/*.cpp \
   "${AIDL_BUILD}/libelish618_aidl.a" \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -lm -ldl -lc \
   -o "${GFX_OUT}/elish618_gatekeeper"
 
-python3 "${ROOT_DIR}/scripts/patch-libhwui-blur.py" \
-  --emit-header-only "${ROOT_DIR}/build/hwui_blur_patch.inc"
+python3 scripts/patch-libhwui-blur.py \
+  --emit-header-only build/hwui_blur_patch.inc
 
 "${CLANG64}" -O2 -fPIE -pie \
-  -I"${ROOT_DIR}/build" \
-  -I"${ROOT_DIR}/src/gpumem_bpf" \
-  "${ROOT_DIR}/src/gpumem_bpf/"*.c \
+  -I"build" \
+  -Isrc/gpumem_bpf \
+  src/gpumem_bpf/*.c \
   -ldl -lc \
   -o "${GFX_OUT}/elish618_gpumem_bpf"
 
-echo "==> [5.5/6] 编译主线 AIDL IBluetoothHci V1 服务 (elish618_bluetooth) 与 SLPI FastRPC 桥接 (elish618_hexagonrpcd)..."
+echo "==> 蓝牙服务和传感器 FastRPC"
 "${CLANG64}" -O2 -fPIE -pie \
-  "${ROOT_DIR}/src/elish618_bluetooth.c" \
+  src/bluetooth/elish618_bluetooth.c \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -ldl -lc \
   -o "${GFX_OUT}/elish618_bluetooth"
 
 "${CLANG64}" -O2 -fPIE -pie \
-  -I"${ROOT_DIR}/src/hexagonrpc/include" \
-  -I"${ROOT_DIR}/src/hexagonrpc/hexagonrpcd" \
-  "${ROOT_DIR}/src/hexagonrpc/libhexagonrpc/"*.c \
-  "${ROOT_DIR}/src/hexagonrpc/libhexagonrpc/interface/"*.c \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/apps_mem.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/apps_std.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/hexagonfs.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/hexagonfs_mapped.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/hexagonfs_plat_subtype_name.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/hexagonfs_virt_dir.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/iobuffer.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/listener.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/localctl.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/rpcd.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/rpcd_builder.c" \
-  "${ROOT_DIR}/src/hexagonrpc/hexagonrpcd/interface/"*.c \
+  -Isrc/hexagonrpc/include \
+  -Isrc/hexagonrpc/hexagonrpcd \
+  src/hexagonrpc/libhexagonrpc/*.c \
+  src/hexagonrpc/libhexagonrpc/interface/*.c \
+  src/hexagonrpc/hexagonrpcd/apps_mem.c \
+  src/hexagonrpc/hexagonrpcd/apps_std.c \
+  src/hexagonrpc/hexagonrpcd/hexagonfs.c \
+  src/hexagonrpc/hexagonrpcd/hexagonfs_mapped.c \
+  src/hexagonrpc/hexagonrpcd/hexagonfs_plat_subtype_name.c \
+  src/hexagonrpc/hexagonrpcd/hexagonfs_virt_dir.c \
+  src/hexagonrpc/hexagonrpcd/iobuffer.c \
+  src/hexagonrpc/hexagonrpcd/listener.c \
+  src/hexagonrpc/hexagonrpcd/localctl.c \
+  src/hexagonrpc/hexagonrpcd/rpcd.c \
+  src/hexagonrpc/hexagonrpcd/rpcd_builder.c \
+  src/hexagonrpc/hexagonrpcd/interface/*.c \
   -lc \
   -o "${GFX_OUT}/elish618_hexagonrpcd"
 
-echo "==> [6/7] 编译纯软 AIDL KeyMint V5 宿主 (elish618_keymint) 并校验 Turnip 线性颜色附件补丁..."
+echo "==> 软件 KeyMint 和 Turnip 校验"
 if [ -f "${GFX_OUT}/vulkan.adreno.so" ]; then
-  python3 "${ROOT_DIR}/scripts/patch-turnip-linear-sysmem.py" --target "${GFX_OUT}/vulkan.adreno.so"
+  python3 scripts/patch-turnip-linear-sysmem.py --target "${GFX_OUT}/vulkan.adreno.so"
 fi
 "${CLANG64}" -O2 -fPIE -nostartfiles \
-  "${ROOT_DIR}/src/elish618_keymint.c" \
+  src/keymint/elish618_keymint.c \
   "${SYSROOT_LIBS}/android.hardware.security.keymint-V5-ndk.so" \
   "${SYSROOT_LIBS}/android.hardware.security.rkp-V3-ndk.so" \
   "${SYSROOT_LIBS}/android.hardware.security.sharedsecret-V1-ndk.so" \
   "${SYSROOT_LIBS}/android.hardware.security.secureclock-V1-ndk.so" \
   -L"${SYSROOT_LIBS}" -Wl,--export-dynamic -Wl,--allow-shlib-undefined -Wl,-e,_start \
   -lkeymint_fake_latest -lbinder_ndk -lc++ -lc -ldl \
-  -o "${ROOT_DIR}/build/elish618_keymint"
+  -o build/elish618_keymint
 
-echo "==> [7/7] 编译原生 2D 人脸识别系统服务 (elish618_facesvc.jar)..."
+echo "==> 触控设置和软件人脸"
 resolve_sdk_root() {
   local cand
   for cand in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$(cd "${NDK_DIR}/../.." 2>/dev/null && pwd)" "${HOME}/Library/Android/sdk" "${HOME}/Android/Sdk"; do
@@ -235,23 +225,25 @@ export JAVA_HOME="${JAVA_HOME_DIR}"
 
 ANDROID_JAR="$(ls -1 "${SDK_ROOT}/platforms/"android-*/android.jar 2>/dev/null | sort -V | tail -n 1)"
 D8_BIN="$(ls -1 "${SDK_ROOT}/build-tools/"*/d8 2>/dev/null | sort -V | tail -n 1)"
-FACE_CLASSES_DIR="${ROOT_DIR}/build/face-classes"
+TOUCH_CLASSES_DIR=build/touch-classes
 
-rm -rf "${FACE_CLASSES_DIR}" "${GFX_OUT}/elish618_facesvc.jar"
-mkdir -p "${FACE_CLASSES_DIR}"
+rm -rf "${TOUCH_CLASSES_DIR}" "${GFX_OUT}/elish618_touch_settings.jar"
+mkdir -p "${TOUCH_CLASSES_DIR}"
 "${JAVAC_BIN}" --release 17 -encoding UTF-8 \
   -classpath "${ANDROID_JAR}" \
-  -d "${FACE_CLASSES_DIR}" \
-  "${ROOT_DIR}/src/face/"*.java
+  -d "${TOUCH_CLASSES_DIR}" \
+  src/touch/ElishTouchSettings.java
 
 CLASS_FILES=()
 while IFS= read -r -d '' cf; do
   CLASS_FILES+=("${cf}")
-done < <(find "${FACE_CLASSES_DIR}" -name "*.class" -print0)
+done < <(find "${TOUCH_CLASSES_DIR}" -name "*.class" -print0)
 
 "${D8_BIN}" --min-api 35 --lib "${ANDROID_JAR}" \
-  --output "${GFX_OUT}/elish618_facesvc.jar" \
+  --output "${GFX_OUT}/elish618_touch_settings.jar" \
   "${CLASS_FILES[@]}"
+
+bash scripts/build-face.sh
 
 chmod +x "${GFX_OUT}/elish618_allocator" \
          "${GFX_OUT}/elish618_composer3" \
@@ -259,6 +251,6 @@ chmod +x "${GFX_OUT}/elish618_allocator" \
          "${GFX_OUT}/elish618_gpumem_bpf" \
          "${GFX_OUT}/elish618_bluetooth" \
          "${GFX_OUT}/elish618_hexagonrpcd" \
-         "${ROOT_DIR}/build/elish618_keymint"
+         build/elish618_keymint
 
-echo "==> 全部用户态组件编译成功!"
+echo "==> 用户态组件编译完成"

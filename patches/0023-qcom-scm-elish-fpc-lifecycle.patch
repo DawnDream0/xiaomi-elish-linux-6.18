@@ -1,0 +1,274 @@
+Subject: [PATCH] firmware: qcom: support elish vendor listeners and signed applications
+
+对照小米 elish-r-oss 52a2f180865f8368828985d6384130acd093fa93
+drivers/misc/qseecom.c 与 include/soc/qcom/qseecomi.h。支持原厂监听服务和固定
+签名应用的内核生命周期接口，保持现有 SCM 白名单和用户态访问边界。
+
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -4,5 +4,7 @@
+  */
+ 
+-#include <linux/arm-smccc.h>
++#include <crypto/sha2.h>
++#include <linux/xarray.h>
++#include <linux/arm-smccc.h>
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
+@@ -99,5 +101,6 @@
+ enum qcom_scm_qseecom_tz_svc {
+ 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
+-	QSEECOM_TZ_SVC_APP_MGR			= 1,
++	QSEECOM_TZ_SVC_APP_MGR			= 1,
++	QSEECOM_TZ_SVC_LISTENER			= 2,
+ 	QSEECOM_TZ_SVC_INFO			= 6,
+ };
+@@ -104,5 +107,8 @@
+ 
+ enum qcom_scm_qseecom_tz_cmd_app {
+-	QSEECOM_TZ_CMD_APP_SEND			= 1,
++	QSEECOM_TZ_CMD_APP_SEND			= 1,
++	QSEECOM_TZ_CMD_APP_START		= 1,
++	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
++	QSEECOM_TZ_CMD_LISTENER_RESPONSE	= 3,
+ 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+ };
+@@ -1799,6 +1805,84 @@
+ 	return 0;
+ }
+ 
++/* 仅在 elish 使用厂商监听协议。注册、交付和撤销均由 SCM 调用锁串行化。 */
++static DEFINE_XARRAY(elish_listeners);
++
++int qcom_scm_elish_listener(struct qcom_elish_listener *l, bool enable)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_LISTENER,
++		.cmd = enable ? 6 : 2,
++		.arginfo = enable ?
++			QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL) :
++			QCOM_SCM_ARGS(1, QCOM_SCM_VAL),
++		.args = { l->id },
++	};
++	struct qcom_scm_qseecom_resp res = {};
++	int ret;
++
++	if (!of_machine_is_compatible("xiaomi,elish"))
++		return -ENODEV;
++	guard(mutex)(&qcom_scm_qseecom_call_lock);
++	if (enable) {
++		desc.args[1] = qcom_tzmem_to_phys(l->buffer);
++		desc.args[2] = l->size;
++		if (!desc.args[1])
++			return -EINVAL;
++		ret = xa_insert(&elish_listeners, l->id, l, GFP_KERNEL);
++		if (ret)
++			return ret;
++	} else if (xa_load(&elish_listeners, l->id) != l) {
++		return -ENOENT;
++	}
++	ret = __qcom_scm_qseecom_call(&desc, &res);
++	/* 对照原厂 4.19，只有固件不支持 SMCInvoke 注册时才使用传统接口。 */
++	if (enable && ret == -EIO) {
++		desc.cmd = 1;
++		ret = __qcom_scm_qseecom_call(&desc, &res);
++	}
++	if (!ret && res.result != QSEECOM_RESULT_SUCCESS)
++		ret = -EACCES;
++	if (!enable || ret)
++		xa_erase(&elish_listeners, l->id);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_elish_listener);
++
++static int elish_complete_listeners(struct qcom_scm_qseecom_resp *res)
++{
++	int error = 0;
++
++	/* 4.19 对 INCOMPLETE 以 data 的低 32 位查找监听器。安全端此时仍
++	 * 持有应用缓冲，无论监听结果如何，都必须回复并等到本次事务结束。
++	 */
++	while (res->result == QSEECOM_RESULT_INCOMPLETE) {
++		u32 id = lower_32_bits(res->data);
++		struct qcom_scm_desc reply = {
++			.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++			.svc = QSEECOM_TZ_SVC_LISTENER,
++			.cmd = QSEECOM_TZ_CMD_LISTENER_RESPONSE,
++			.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL),
++			.args = { id, QSEECOM_RESULT_FAILURE },
++		};
++		struct qcom_elish_listener *l;
++		int ret;
++
++		l = xa_load(&elish_listeners, id);
++		dma_rmb();
++		if (l && !l->dispatch(l))
++			reply.args[1] = QSEECOM_RESULT_SUCCESS;
++		dma_wmb();
++		ret = __qcom_scm_qseecom_call(&reply, res);
++		if (ret)
++			return ret;
++		if (reply.args[1] != QSEECOM_RESULT_SUCCESS)
++			error = -ENOTCONN;
++	}
++	return error;
++}
++
+ /**
+  * qcom_scm_qseecom_call() - Perform a QSEECOM SCM call.
+  * @desc: SCM call descriptor.
+@@ -1823,4 +1907,7 @@
+ 	mutex_lock(&qcom_scm_qseecom_call_lock);
+ 	status = __qcom_scm_qseecom_call(desc, res);
++	if (!status && res->result == QSEECOM_RESULT_INCOMPLETE &&
++	    of_machine_is_compatible("xiaomi,elish"))
++		status = elish_complete_listeners(res);
+ 	mutex_unlock(&qcom_scm_qseecom_call_lock);
+ 
+@@ -1933,5 +2020,125 @@
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
++
++/*
++ * K81A 原厂 QSEECom 使用 MDT + b00..b07 的连续布局。
++ * 仅接受原机 fpcenu 和 cardapp 签名镜像，不接收物理地址、
++ * 应用 ID 或 SCM 命令的接口。指纹传感器识别和认证仍由原厂客户端负责。
++ */
++static DEFINE_MUTEX(elish_app_lock);
++static u32 elish_app_ids[ELISH_APP_COUNT];
++
++static int elish_app_image(enum elish_app app, const void *image, size_t size)
++{
++	/* V816.0.2.0.TKYCNXM 的分段文件摘要，安全端还会验证原厂签名。 */
++	static const u8 fpc[SHA256_DIGEST_SIZE] = {
++		0xda, 0xf5, 0xb7, 0x84, 0xa3, 0xa7, 0x19, 0x7e,
++		0x2e, 0x70, 0xb2, 0xd8, 0xcd, 0xf5, 0xef, 0xbc,
++		0xea, 0x40, 0xd4, 0xe4, 0x33, 0xd7, 0xf5, 0xbf,
++		0xb7, 0xa6, 0x8c, 0x72, 0xab, 0x4e, 0x72, 0x00,
++	};
++	static const u8 card[SHA256_DIGEST_SIZE] = {
++		0x25, 0xc9, 0xa1, 0x51, 0x64, 0x11, 0x79, 0x47,
++		0x04, 0xb5, 0x71, 0xbc, 0x62, 0xa4, 0x2a, 0x32,
++		0x54, 0x53, 0xc8, 0x41, 0x60, 0x6d, 0xdd, 0xd8,
++		0x9b, 0x48, 0x17, 0x97, 0x98, 0x02, 0x42, 0xe4,
++	};
++	u8 digest[SHA256_DIGEST_SIZE];
++	sha256(image, size, digest);
++	return memcmp(digest, app == ELISH_FPC ? fpc : card, sizeof(digest)) ? -EKEYREJECTED : 0;
++}
++
++static int elish_app_lifecycle(struct qcom_scm_desc *desc, u32 *new_id)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	int ret;
++
++	ret = qcom_scm_qseecom_call(desc, &res);
++	if (ret)
++		return ret;
++	if (res.result != QSEECOM_RESULT_SUCCESS) {
++		dev_err(__scm->dev, "elish app lifecycle status=%llu type=%#llx\n",
++			res.result, res.resp_type);
++		return -EIO;
++	}
++	if (new_id) {
++		if (res.resp_type != QSEECOM_SCM_RES_APP_ID || !res.data)
++			return -EPROTO;
++		*new_id = res.data;
++	}
++	return 0;
++}
++
++int qcom_scm_elish_start(enum elish_app app, const void *data, size_t len, u32 *app_id)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_APP_MGR,
++		.cmd = QSEECOM_TZ_CMD_APP_START,
++		.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL),
++	};
++	dma_addr_t dma;
++	void *image;
++	u32 id;
++	int ret;
++
++	if (!of_machine_is_compatible("xiaomi,elish"))
++		return -ENODEV;
++	if ((unsigned int)app >= ELISH_APP_COUNT ||
++	    len != (app == ELISH_FPC ? 2548610 : 59655))
++		return -EBADMSG;
++	guard(mutex)(&elish_app_lock);
++	if (elish_app_ids[app])
++		return -EBUSY;
++	ret = qcom_scm_qseecom_app_get_id(app == ELISH_FPC ? "fpcenu" : "cardapp", &id);
++	if (ret != -ENOENT) {
++		dev_err(__scm->dev, "elish pre-load lookup: %d\n", ret);
++		return ret ?: -EEXIST;
++	}
++
++	image = dma_alloc_coherent(__scm->dev, len, &dma, GFP_KERNEL);
++	if (!image)
++		return -ENOMEM;
++	/* 先复制到内核专用 DMA 缓冲再校验，校验后用户态不能再改动镜像。 */
++	memcpy(image, data, len);
++	ret = elish_app_image(app, image, len);
++	if (!ret) {
++		desc.args[0] = app == ELISH_FPC ? 7464 : 7260; /* 该签名镜像的 MDT 长度 */
++		desc.args[1] = len;
++		desc.args[2] = dma;
++		dma_wmb();
++		ret = elish_app_lifecycle(&desc, &elish_app_ids[app]);
++	}
++	if (!ret)
++		*app_id = elish_app_ids[app];
++	dma_free_coherent(__scm->dev, len, image, dma);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_elish_start);
++
++/* 只卸载本驱动成功启动的实例，不影响引导固件或其他客户端。 */
++int qcom_scm_elish_stop(enum elish_app app)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_APP_MGR,
++		.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN,
++		.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL),
++	};
++	int ret;
++
++	if ((unsigned int)app >= ELISH_APP_COUNT)
++		return -EINVAL;
++	guard(mutex)(&elish_app_lock);
++	if (!elish_app_ids[app])
++		return -ENOENT;
++	desc.args[0] = elish_app_ids[app];
++	ret = elish_app_lifecycle(&desc, NULL);
++	if (!ret)
++		elish_app_ids[app] = 0;
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_elish_stop);
+ 
+ /**
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -156,5 +156,15 @@
+ #ifdef CONFIG_QCOM_QSEECOM
+ 
+-int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
++int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
++enum elish_app { ELISH_FPC, ELISH_CARD, ELISH_APP_COUNT };
++int qcom_scm_elish_start(enum elish_app app, const void *data, size_t len, u32 *app_id);
++int qcom_scm_elish_stop(enum elish_app app);
++
++struct qcom_elish_listener {
++	u32 id, size;
++	void *buffer;
++	int (*dispatch)(struct qcom_elish_listener *listener);
++};
++int qcom_scm_elish_listener(struct qcom_elish_listener *l, bool enable);
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size);

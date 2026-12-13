@@ -3,13 +3,9 @@
  */
 
 #include "audio_hal_internal.h"
+#include <sys/system_properties.h>
 
 static pthread_mutex_t g_mixer_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool g_mixer_playback_ready = false;
-static bool g_mixer_headphone_ready = false;
-static bool g_mixer_capture_ready = false;
-static bool g_playback_use_headphone = false;
-
 static int ctl_set_int(int cfd, const char *name, long val) {
     struct snd_ctl_elem_info info;
     memset(&info, 0, sizeof(info));
@@ -77,143 +73,113 @@ static int ctl_set_enum_str(int cfd, const char *name, const char *item_name) {
     return ioctl(cfd, SNDRV_CTL_IOCTL_ELEM_WRITE, &ev);
 }
 
-void configure_playback_route(bool use_headphone) {
+/* K81A 的静态/动态覆盖表分别定义模拟和数字增益。路由切换先断开旧通路，
+ * 配置好目标增益再接通，避免耳机初始化期间误开外放。 */
+int configure_playback_route(bool headphone, audio_mode_t mode) {
     pthread_mutex_lock(&g_mixer_lock);
-    int cfd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
-    if (cfd < 0) {
-        pthread_mutex_unlock(&g_mixer_lock);
-        return;
+    int fd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
+    int rc = 0;
+    if (fd < 0) {
+        rc = -errno;
+        goto done;
     }
-
-    if (use_headphone) {
-        ctl_set_int(cfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 0);
-        int r_fe = ctl_set_int(cfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 1);
-        if (!g_mixer_headphone_ready) {
-            int r_rx0 = ctl_set_enum_str(cfd, "RX_MACRO RX0 MUX", "AIF1_PB");
-            int r_rx1 = ctl_set_enum_str(cfd, "RX_MACRO RX1 MUX", "AIF1_PB");
-            int r_m0  = ctl_set_enum_str(cfd, "RX INT0_1 MIX1 INP0", "RX0");
-            int r_m1  = ctl_set_enum_str(cfd, "RX INT1_1 MIX1 INP0", "RX1");
-            ctl_set_enum_str(cfd, "RX INT0 DEM MUX", "CLSH_DSM_OUT");
-            ctl_set_enum_str(cfd, "RX INT1 DEM MUX", "CLSH_DSM_OUT");
-            ctl_set_int(cfd, "RX_RX0 Digital Volume", 84); /* 0 dB */
-            ctl_set_int(cfd, "RX_RX1 Digital Volume", 84);
-            int r_hl = ctl_set_int(cfd, "HPHL_RDAC Switch", 1);
-            int r_hr = ctl_set_int(cfd, "HPHR_RDAC Switch", 1);
-            ctl_set_int(cfd, "HPHL Switch", 1);
-            ctl_set_int(cfd, "HPHR Switch", 1);
-            ctl_set_int(cfd, "HPHL Volume", 20);
-            ctl_set_int(cfd, "HPHR Volume", 20);
-            if (r_fe == 0 && r_rx0 == 0 && r_rx1 == 0 && r_m0 == 0 && r_m1 == 0 &&
-                r_hl == 0 && r_hr == 0) {
-                g_mixer_headphone_ready = true;
-                ALOGI("Configured mainline RX-Macro + WCD938x HPHL/HPHR headphone route on MultiMedia1");
-            }
-        }
+    if (headphone) {
+        const int gain = mode == AUDIO_MODE_IN_CALL || mode == AUDIO_MODE_IN_COMMUNICATION ? 16 : 20;
+        rc |= ctl_set_int(fd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 0);
+        rc |= ctl_set_enum_str(fd, "RX_MACRO RX0 MUX", "AIF1_PB");
+        rc |= ctl_set_enum_str(fd, "RX_MACRO RX1 MUX", "AIF1_PB");
+        rc |= ctl_set_enum_str(fd, "RX INT0_1 MIX1 INP0", "RX0");
+        rc |= ctl_set_enum_str(fd, "RX INT1_1 MIX1 INP0", "RX1");
+        rc |= ctl_set_enum_str(fd, "RX INT0 DEM MUX", "CLSH_DSM_OUT");
+        rc |= ctl_set_enum_str(fd, "RX INT1 DEM MUX", "CLSH_DSM_OUT");
+        rc |= ctl_set_enum_str(fd, "RX HPH Mode", "CLS_H_LOHIFI");
+        rc |= ctl_set_int(fd, "RX_COMP1 Switch", 0);
+        rc |= ctl_set_int(fd, "RX_COMP2 Switch", 0);
+        rc |= ctl_set_int(fd, "HPHL_COMP Switch", 0);
+        rc |= ctl_set_int(fd, "HPHR_COMP Switch", 0);
+        rc |= ctl_set_int(fd, "RX_RX0 Digital Volume", 72);
+        rc |= ctl_set_int(fd, "RX_RX1 Digital Volume", 72);
+        rc |= ctl_set_int(fd, "HPHL Volume", gain);
+        rc |= ctl_set_int(fd, "HPHR Volume", gain);
+        rc |= ctl_set_int(fd, "HPHL_RDAC Switch", 1);
+        rc |= ctl_set_int(fd, "HPHR_RDAC Switch", 1);
+        rc |= ctl_set_int(fd, "HPHL Switch", 1);
+        rc |= ctl_set_int(fd, "HPHR Switch", 1);
+        if (!rc) rc = ctl_set_int(fd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 1);
     } else {
-        ctl_set_int(cfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 0);
-        ctl_set_int(cfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 1);
+        static const char *const amps[] = {"TRH","TLH","TRL","TLL","BRH","BLH","BLL","BRL"};
+        char ready[PROP_VALUE_MAX] = {};
+        __system_property_get("vendor.audio.elish.protection.ready", ready);
+        const bool protected = !strcmp(ready, "1");
+        rc |= ctl_set_int(fd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 0);
+        rc |= ctl_set_int(fd, "HPHL Switch", 0);
+        rc |= ctl_set_int(fd, "HPHR Switch", 0);
+        for (size_t i = 0; i < sizeof(amps) / sizeof(amps[0]); ++i) {
+            char name[64];
+            snprintf(name, sizeof(name), "%s PCM Source", amps[i]);
+            rc |= ctl_set_enum_str(fd, name, protected ? "DSP" : "ASP");
+            snprintf(name, sizeof(name), "%s DRE Switch", amps[i]);
+            rc |= ctl_set_int(fd, name, 1);
+            snprintf(name, sizeof(name), "%s Digital PCM Volume", amps[i]);
+            rc |= ctl_set_int(fd, name, 817);
+            snprintf(name, sizeof(name), "%s Analog PCM Volume", amps[i]);
+            // 原厂 18 档与分扬声器保护参数配套。旧树临时引导仍用已有 ASP 音量。
+            rc |= ctl_set_int(fd, name, protected ? 18 : SAFE_CS35L41_ANALOG_GAIN);
+        }
+        if (!rc) rc = ctl_set_int(fd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 1);
     }
-
-    g_playback_use_headphone = use_headphone;
-    close(cfd);
+    close(fd);
+done:
     pthread_mutex_unlock(&g_mixer_lock);
+    return rc ? -EIO : 0;
 }
 
-void configure_alsa_mixer(bool want_playback, bool want_capture) {
+/* 原厂 handset-mic / handset-dmic-endfire / speaker-mic / headset-mic。
+ * 主线 PCM 固定两通道，单麦录音只取 DEC0，避免混入另一支麦克风。 */
+int configure_capture_route(const elish_stream_in_t *in) {
+    const bool headset = in->devices == AUDIO_DEVICE_IN_WIRED_HEADSET;
+    const bool back = in->devices == AUDIO_DEVICE_IN_BACK_MIC;
+    const bool dual = !headset && !back;
+    const bool stereo = in->channel_mask == AUDIO_CHANNEL_IN_STEREO ||
+                        in->source == AUDIO_SOURCE_VOICE_COMMUNICATION;
+    const int gain = stereo && in->source != AUDIO_SOURCE_VOICE_COMMUNICATION ? 8 : 6;
     pthread_mutex_lock(&g_mixer_lock);
-    if ((!want_playback || g_mixer_playback_ready) &&
-        (!want_capture || g_mixer_capture_ready)) {
-        if (want_playback || want_capture) {
-            int rfd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
-            if (rfd >= 0) {
-                if (want_playback) {
-                    if (g_playback_use_headphone) {
-                        ctl_set_int(rfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 0);
-                        ctl_set_int(rfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 1);
-                    } else {
-                        ctl_set_int(rfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 0);
-                        ctl_set_int(rfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 1);
-                    }
-                }
-                if (want_capture) {
-                    ctl_set_int(rfd, "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 1);
-                }
-                close(rfd);
-            }
-        }
+    int fd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
         pthread_mutex_unlock(&g_mixer_lock);
-        return;
+        return -ENODEV;
     }
-
-    int cfd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
-    if (cfd < 0) {
-        pthread_mutex_unlock(&g_mixer_lock);
-        return;
+    int rc = ctl_set_int(fd, "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 0);
+    rc |= ctl_set_int(fd, "ADC1_MIXER Switch", dual);
+    rc |= ctl_set_int(fd, "ADC2_MIXER Switch", headset);
+    rc |= ctl_set_int(fd, "ADC4_MIXER Switch", !headset);
+    rc |= ctl_set_int(fd, "ADC1 Switch", dual);
+    rc |= ctl_set_int(fd, "ADC2 Switch", headset);
+    rc |= ctl_set_int(fd, "ADC4 Switch", !headset);
+    rc |= ctl_set_int(fd, "DEC0_BCS Switch", headset);
+    if (headset) {
+        rc |= ctl_set_enum_str(fd, "HDR12 MUX", "NO_HDR12");
+        rc |= ctl_set_enum_str(fd, "ADC2 MUX", "INP2");
+        rc |= ctl_set_int(fd, "ADC2 Volume", 8);
+    } else {
+        rc |= ctl_set_enum_str(fd, "ADC4 MUX", "INP5");
+        rc |= ctl_set_int(fd, "ADC4 Volume", back ? 6 : gain);
+        if (dual) rc |= ctl_set_int(fd, "ADC1 Volume", gain);
     }
-
-    if (want_playback && !g_mixer_playback_ready) {
-        static const char *const kAmps[8] = {
-            "TRH", "TLH", "TRL", "TLL", "BRH", "BLH", "BRL", "BLL"
-        };
-        int routed = ctl_set_int(cfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 1);
-        int ok_amps = 0;
-        for (int i = 0; i < 8; ++i) {
-            char cname[64];
-            snprintf(cname, sizeof(cname), "%s PCM Source", kAmps[i]);
-            if (ctl_set_enum_str(cfd, cname, "ASP") == 0) {
-                ++ok_amps;
-            }
-            snprintf(cname, sizeof(cname), "%s DRE Switch", kAmps[i]);
-            ctl_set_int(cfd, cname, 1);
-            snprintf(cname, sizeof(cname), "%s Digital PCM Volume", kAmps[i]);
-            ctl_set_int(cfd, cname, 817); /* 0 dB (min=-817, max=913) */
-            snprintf(cname, sizeof(cname), "%s Analog PCM Volume", kAmps[i]);
-            ctl_set_int(cfd, cname, SAFE_CS35L41_ANALOG_GAIN);
-        }
-        if (routed == 0 && ok_amps > 0) {
-            g_mixer_playback_ready = true;
-            ALOGI("Configured mainline Q6 + %d/8 CS35L41 speaker amps (ASP mode, gain=%d)",
-                  ok_amps, SAFE_CS35L41_ANALOG_GAIN);
-        }
+    rc |= ctl_set_enum_str(fd, "TX DEC0 MUX", "SWR_MIC");
+    rc |= ctl_set_enum_str(fd, "TX SMIC MUX0", headset ? "ADC1" : dual && stereo ? "ADC0" : "ADC3");
+    rc |= ctl_set_int(fd, "TX_DEC0 Volume", 84);
+    rc |= ctl_set_int(fd, "TX_AIF1_CAP Mixer DEC0", 1);
+    rc |= ctl_set_int(fd, "TX_AIF1_CAP Mixer DEC1", dual);
+    if (dual) {
+        rc |= ctl_set_enum_str(fd, "TX DEC1 MUX", "SWR_MIC");
+        rc |= ctl_set_enum_str(fd, "TX SMIC MUX1", stereo ? "ADC3" : "ADC0");
+        rc |= ctl_set_int(fd, "TX_DEC1 Volume", 84);
     }
-
-    if (want_capture && !g_mixer_capture_ready) {
-        /*
-         * 小米平板 5 Pro (elish) 物理麦克风接在 WCD938x 模拟通道 (AMIC1/ADC1 + AMIC5/ADC4)
-         * 经 SoundWire swr2 -> LPASS TX-Macro -> TX_CODEC_DMA_TX_3 -> MultiMedia2。
-         */
-        int r_fe   = ctl_set_int(cfd, "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 1);
-        int r_cap0 = ctl_set_int(cfd, "TX_AIF1_CAP Mixer DEC0", 1);
-        int r_cap1 = ctl_set_int(cfd, "TX_AIF1_CAP Mixer DEC1", 1);
-        int r_dec0 = ctl_set_enum_str(cfd, "TX DEC0 MUX", "SWR_MIC");
-        int r_dec1 = ctl_set_enum_str(cfd, "TX DEC1 MUX", "SWR_MIC");
-        int r_sm0  = ctl_set_enum_str(cfd, "TX SMIC MUX0", "ADC0");
-        int r_sm1  = ctl_set_enum_str(cfd, "TX SMIC MUX1", "ADC3");
-        ctl_set_int(cfd, "TX_DEC0 Volume", 84); /* 0 dB (-84..+40 dB) */
-        ctl_set_int(cfd, "TX_DEC1 Volume", 84);
-
-        int r_mux4 = ctl_set_enum_str(cfd, "ADC4 MUX", "INP5");
-        int r_mix1 = ctl_set_int(cfd, "ADC1_MIXER Switch", 1);
-        int r_mix4 = ctl_set_int(cfd, "ADC4_MIXER Switch", 1);
-        ctl_set_int(cfd, "ADC1 Switch", 1);
-        ctl_set_int(cfd, "ADC4 Switch", 1);
-        ctl_set_int(cfd, "ADC1 Volume", 12); /* 0..20 */
-        ctl_set_int(cfd, "ADC4 Volume", 12);
-
-        if (r_fe == 0 && r_cap0 == 0 && r_cap1 == 0 &&
-            r_dec0 == 0 && r_dec1 == 0 && r_sm0 == 0 && r_sm1 == 0 &&
-            r_mux4 == 0 && r_mix1 == 0 && r_mix4 == 0) {
-            g_mixer_capture_ready = true;
-            ALOGI("Configured mainline TX-Macro + WCD938x AMIC1/AMIC5 capture route on MultiMedia2");
-        } else {
-            ALOGW("Capture mixer incomplete: fe=%d tx=(%d,%d,%d,%d,%d,%d) wcd=(%d,%d,%d)",
-                  r_fe, r_cap0, r_cap1, r_dec0, r_dec1, r_sm0, r_sm1,
-                  r_mux4, r_mix1, r_mix4);
-        }
-    }
-
-    close(cfd);
+    if (!rc) rc = ctl_set_int(fd, "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 1);
+    close(fd);
     pthread_mutex_unlock(&g_mixer_lock);
+    return rc ? -EIO : 0;
 }
 
 static void param_init_any(struct snd_pcm_hw_params *p) {
@@ -246,7 +212,6 @@ static void param_set_int(struct snd_pcm_hw_params *p, int var, unsigned int val
 }
 
 int open_alsa_pcm(const char *devnode, bool is_capture) {
-    configure_alsa_mixer(!is_capture, is_capture);
 
     int flags = O_RDWR | O_CLOEXEC | (is_capture ? O_NONBLOCK : 0);
     int fd = open(devnode, flags);
@@ -278,12 +243,13 @@ int open_alsa_pcm(const char *devnode, bool is_capture) {
     swp.stop_threshold = HW_BUFFER_FRAMES;
     swp.xfer_align = 1;
 
-    if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &swp) == 0 && !is_capture && swp.boundary > 0) {
+    if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &swp) < 0) goto failed;
+    if (!is_capture && swp.boundary > 0) {
         /* 启用 ALSA 连续静音回填边界模式，防止 QDSP6 首周期锁存或短音效间隔触发 XRUN 断开 ADSP 会话 */
         swp.stop_threshold = swp.boundary;
         swp.silence_threshold = 0;
         swp.silence_size = swp.boundary;
-        ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &swp);
+        if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &swp) < 0) goto failed;
     }
     if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE, 0) < 0) {
         ALOGW("SNDRV_PCM_IOCTL_PREPARE(%s) failed: %s", devnode, strerror(errno));
@@ -299,9 +265,13 @@ int open_alsa_pcm(const char *devnode, bool is_capture) {
         memset(&xfer, 0, sizeof(xfer));
         xfer.buf = prefill;
         xfer.frames = HW_PERIOD_FRAMES * 2U;
-        ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
+        if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) < 0 ||
+            xfer.result != (snd_pcm_sframes_t)xfer.frames) goto failed;
     }
 
     ALOGI("Opened ALSA PCM %s (%uHz %uch S16_LE)", devnode, HW_RATE, HW_CHANNELS);
     return fd;
+failed:
+    close(fd);
+    return -1;
 }

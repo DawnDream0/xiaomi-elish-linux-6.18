@@ -65,7 +65,7 @@ def build_dtbo(out_path: str) -> None:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="生成 elish V816 ABL 兼容的 dtbo.img")
-    p.add_argument("--out", default="dist/dtbo-6.18.32-elish-v3.img")
+    p.add_argument("--out", default="dist/dtbo-6.18.32-elish.img")
     args = p.parse_args()
     build_dtbo(args.out)
     return 0

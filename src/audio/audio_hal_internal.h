@@ -73,12 +73,24 @@ typedef enum {
 #define AUDIO_CHANNEL_IN_MONO         0x10u
 #define AUDIO_CHANNEL_IN_STEREO       0x0cu
 
+#define AUDIO_DEVICE_IN_WIRED_HEADSET 0x80000010u
+#define AUDIO_DEVICE_IN_BACK_MIC      0x80000080u
+#define AUDIO_SOURCE_VOICE_COMMUNICATION 7
+#define AUDIO_MODE_IN_CALL 2
+#define AUDIO_MODE_IN_COMMUNICATION 3
+
 #define AUDIO_DEVICE_OUT_WIRED_HEADSET    0x4u
 #define AUDIO_DEVICE_OUT_WIRED_HEADPHONE  0x8u
 #define AUDIO_DEVICE_OUT_LINE             0x20000u
 #define AUDIO_DEVICE_OUT_WIRED_MASK       (AUDIO_DEVICE_OUT_WIRED_HEADSET | \
                                            AUDIO_DEVICE_OUT_WIRED_HEADPHONE | \
                                            AUDIO_DEVICE_OUT_LINE)
+#define AUDIO_DEVICE_OUT_BLUETOOTH_A2DP             0x80u
+#define AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_HEADPHONES  0x100u
+#define AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_SPEAKER     0x200u
+#define AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_MASK        (AUDIO_DEVICE_OUT_BLUETOOTH_A2DP | \
+                                                    AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_HEADPHONES | \
+                                                    AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_SPEAKER)
 
 struct hw_module_t;
 struct hw_device_t;
@@ -229,7 +241,7 @@ typedef struct audio_module {
 #define HW_PERIOD_COUNT    8U
 #define HW_BUFFER_FRAMES   (HW_PERIOD_FRAMES * HW_PERIOD_COUNT)
 
-/* 默认硬件功放模拟增益 (范围 0..20，原厂 18；此处取 12，清晰响亮且避免破音) */
+/* 仅用于现有 ASP 通路，不能套用厂商 DSP 保护模式的增益。 */
 #define SAFE_CS35L41_ANALOG_GAIN 12
 
 typedef struct elish_audio_device {
@@ -237,6 +249,7 @@ typedef struct elish_audio_device {
     pthread_mutex_t lock;
     pthread_mutex_t out_pcm_lock;
     int shared_out_fd;
+    bool headphone;
     int active_out_streams;
     float master_vol;
     float voice_vol;
@@ -271,6 +284,7 @@ typedef struct elish_stream_in {
     audio_devices_t devices;
     int pcm_fd;
     bool standby;
+    audio_source_t source;
     uint64_t captured_frames;
     int16_t hw_buf[HW_BUFFER_FRAMES * HW_CHANNELS];
 } elish_stream_in_t;
@@ -307,8 +321,8 @@ static inline size_t in_frame_size(const elish_stream_in_t *in) {
  * ============================================================================ */
 
 /* alsa_mixer_pcm.c */
-ELISH_AUDIO_INTERNAL void configure_alsa_mixer(bool want_playback, bool want_capture);
-ELISH_AUDIO_INTERNAL void configure_playback_route(bool use_headphone);
+ELISH_AUDIO_INTERNAL int configure_capture_route(const elish_stream_in_t *in);
+ELISH_AUDIO_INTERNAL int configure_playback_route(bool use_headphone, audio_mode_t mode);
 ELISH_AUDIO_INTERNAL int open_alsa_pcm(const char *devnode, bool is_capture);
 
 /* audio_streams.c */

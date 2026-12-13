@@ -24,6 +24,10 @@ is_usb_configured() {
   return 1
 }
 
+has_usb_power() {
+  [ "$(cat /sys/class/power_supply/usb/online 2>/dev/null)" = "1" ]
+}
+
 exit_if_boot_completed() {
   if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
     if [ ! -s /system_ext/priv-app/MiuiSystemUI/oat/arm64/MiuiSystemUI.odex ]; then
@@ -35,34 +39,26 @@ exit_if_boot_completed() {
   fi
 }
 
-logk "started unattended USB failsafe watchdog"
-waited=0
-while [ $waited -lt 90 ]; do
-  # 系统已经启动时，无论 USB 是否连接都结束看门狗。
+logk "started boot-only USB watchdog"
+while ! is_usb_configured; do
+  # 清数据后的首启可超过 90 秒。未曾建立数据连接时，不能依据 USB 判断开机失败。
   exit_if_boot_completed
-  if is_usb_configured; then
-    logk "USB configured confirmed at +${waited}s"
-    break
-  fi
   sleep 2
-  waited=$((waited + 2))
 done
-
-exit_if_boot_completed
-if ! is_usb_configured && [ ! -f /dev/elish618_wdog_pause ]; then
-  trigger_fastboot "USB never reached configured state within 90s"
-  exit 0
-fi
+logk "USB data link established during boot"
 
 lost=0
 while true; do
   sleep 3
   exit_if_boot_completed
-  if [ -f /dev/elish618_wdog_pause ]; then
+  # 拔线后关闭本次保护，即使随后改插充电器也不因 USB 数据缺失重启。
+  if ! has_usb_power; then
+    while ! is_usb_configured; do
+      exit_if_boot_completed
+      sleep 2
+    done
     lost=0
-    continue
-  fi
-  if is_usb_configured; then
+  elif [ -f /dev/elish618_wdog_pause ] || is_usb_configured; then
     lost=0
   else
     lost=$((lost + 3))

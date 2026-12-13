@@ -26,6 +26,16 @@ resolve_adb_serial() {
 SERIAL="$(resolve_adb_serial "${1:-}")"
 OUT_DIR="${2:-backups/${SERIAL}}"
 
+# adbd 已以 root 运行时直接读取。普通调试会话通过 su 读取，校验也使用相同权限。
+ADB_UID="$(adb -s "${SERIAL}" shell id -u | tr -d '\r\n')"
+device_root() {
+  if [[ "${ADB_UID}" == 0 ]]; then
+    adb -s "${SERIAL}" exec-out "$1"
+  else
+    adb -s "${SERIAL}" exec-out "su -c '$1'"
+  fi
+}
+
 mkdir -p "${OUT_DIR}"
 
 SLOT="$(adb -s "${SERIAL}" shell getprop ro.boot.slot_suffix | tr -d '\r\n')"
@@ -38,17 +48,17 @@ echo "设备: ${SERIAL}，当前槽位: ${SLOT}，备份目录: ${OUT_DIR}"
 for PART in boot dtbo vendor_boot; do
   TARGET="${PART}${SLOT}"
   echo "正在备份 ${TARGET}..."
-  adb -s "${SERIAL}" shell "su -c 'dd if=/dev/block/by-name/${TARGET} bs=4M 2>/dev/null'" > "${OUT_DIR}/${TARGET}.img"
+  device_root "dd if=/dev/block/by-name/${TARGET} bs=4M 2>/dev/null" > "${OUT_DIR}/${TARGET}.img"
 done
 
-adb -s "${SERIAL}" shell "su -c 'zcat /proc/config.gz'" > "${OUT_DIR}/running.config"
-adb -s "${SERIAL}" shell "su -c 'cat /proc/cmdline'" > "${OUT_DIR}/cmdline.txt"
+device_root "zcat /proc/config.gz" > "${OUT_DIR}/running.config"
+device_root "cat /proc/cmdline" > "${OUT_DIR}/cmdline.txt"
 
 echo "正在校验 SHA-256..."
 for PART in boot dtbo vendor_boot; do
   TARGET="${PART}${SLOT}"
   LOCAL_HASH="$(shasum -a 256 "${OUT_DIR}/${TARGET}.img" | awk '{print $1}')"
-  DEV_HASH="$(adb -s "${SERIAL}" shell "su -c 'sha256sum /dev/block/by-name/${TARGET}'" | awk '{print $1}')"
+  DEV_HASH="$(device_root "sha256sum /dev/block/by-name/${TARGET}" | awk '{print $1}')"
   if [[ "${LOCAL_HASH}" != "${DEV_HASH}" ]]; then
     echo "错误: ${TARGET} 哈希不一致! local=${LOCAL_HASH} device=${DEV_HASH}" >&2
     exit 1

@@ -1,6 +1,6 @@
 # 上游参考源与许可证核对清单
 
-本文档梳理本工程在内核补丁、设备树、图形栈、音频栈、触控相机驱动及用户态桥接层所参考或集成的上游开源项目，明确各部分的来源仓库、在本工程中的具体用途与适用许可证。
+[项目首页](../README.md) · [硬件支持](HARDWARE.md) · [第三方声明](../NOTICE)
 
 ---
 
@@ -17,11 +17,11 @@
   - `drivers/net/wireless/ath/ath11k`（`QCA6390` Wi-Fi 6）、`drivers/bluetooth/hci_qca.c`、`drivers/misc/fastrpc.c`、`ktz8866` 背光及 `bq27xxx_battery` 电量计驱动。
 - **本仓库对应文件**：
   - [`config/elish-6.18.32-android.fragment`](../config/elish-6.18.32-android.fragment)
-  - [`patches/0001-elish-6.18.32-boot-safety-usb-pon-bq27xxx.patch`](../patches/0001-elish-6.18.32-boot-safety-usb-pon-bq27xxx.patch)
-  - [`patches/0004-drm-panel-nt36523-backlight-ktz8866-smooth-off.patch`](../patches/0004-drm-panel-nt36523-backlight-ktz8866-smooth-off.patch)
-  - [`patches/0005-media-camss-ov13b10-ov8856-elish.patch`](../patches/0005-media-camss-ov13b10-ov8856-elish.patch)
+  - [DRM 启动阶段的快照处理](../patches/0001-drm-msm-guard-snapshot-before-drm-register.patch)
+  - [NT36523 面板](../src/kernel/drivers/gpu/drm/panel/panel-novatek-nt36523.c) 和 [KTZ8866 背光](../src/kernel/drivers/video/backlight/ktz8866.c)
+  - [`patches/0005-media-elish-camera-pm8008-ov13b10-ov8856.patch`](../patches/0005-media-elish-camera-pm8008-ov13b10-ov8856.patch)
   - [`patches/0006-audio-leds-vcm-hall-elish.patch`](../patches/0006-audio-leds-vcm-hall-elish.patch)
-  - [`patches/0007-Revert-wifi-ath11k-move-to-new-pci_alloc_irq_vectors.patch`](../patches/0007-Revert-wifi-ath11k-move-to-new-pci_alloc_irq_vectors.patch)
+  - [`patches/0007-wifi-ath11k-qca6390-android-p2p.patch`](../patches/0007-wifi-ath11k-qca6390-android-p2p.patch)
 
 ---
 
@@ -48,7 +48,7 @@
   - 提供联咏 `Novatek NT36523` SPI 无 Flash TDDI 触控与主动式手写笔固件下载驱动（`drivers/input/touchscreen/nt36523/`）；
   - 提供原厂 4.19 内核设备树中 `res_xbl_uefi_log_region`、`dfps_data_region`、`disp_rdump_region` 保留内存区间、`pm8150_l16` 射频开关供电、`PM8150L` 闪光灯电流及 `DW9714` 对焦马达参数核对依据。
 - **本仓库对应文件**：
-  - [`patches/0003-input-touchscreen-nt36523-spi-elish.patch`](../patches/0003-input-touchscreen-nt36523-spi-elish.patch)（前向移植至 Linux 6.18 内核接口，移除 `fb/drm_notifier` 旧耦合，增加手写笔模式互斥锁与看门狗重刷后的 `RESET_STATE_REK` 就绪同步）
+  - [NT36523 SPI 触控驱动](../src/kernel/drivers/input/touchscreen/nt36523/)和[面板通知接口](../src/kernel/include/drm/nt36523.h)
   - [`scripts/patch-elish-dtb-for-abl.py`](../scripts/patch-elish-dtb-for-abl.py)
 
 ---
@@ -75,7 +75,7 @@
   - 参考 `u_gralloc` fallback prime 线性缓冲区导入路径，适配自研 `elish618_gralloc_handle_t` 魔数与 stride/size 校验。
 - **本仓库对应文件**：
   - [`patches/0002-mesa-turnip-elish618-gralloc-linear.patch`](../patches/0002-mesa-turnip-elish618-gralloc-linear.patch)
-  - [`src/elish618_gralloc.h`](../src/elish618_gralloc.h)
+  - [`src/graphics/elish618_gralloc.h`](../src/graphics/elish618_gralloc.h)
   - [`src/include/`](../src/include/)
 
 ---
@@ -85,10 +85,10 @@
 - **上游地址**：https://chromium.googlesource.com/angle/angle
 - **许可证**：`BSD-3-Clause`
 - **在本工程中的作用**：
-  - 利用 Android 17 系统内置的 ANGLE 库将 OpenGL ES 2.0/3.x 调用转换为 Turnip Vulkan 执行；本仓库编写 `src/elish618_gles_shim.c` 与 `scripts/gen-gles-trampolines.py` 作为前端垫片，修正部分系统应用（如小米天气）在顶点属性槽位与默认帧缓冲状态查询上的差异。
+  - 利用 Android 17 系统内置的 ANGLE 库将 OpenGL ES 2.0/3.x 调用转换为 Turnip Vulkan 执行；本仓库编写 `src/graphics/elish618_gles_shim.c` 与 `scripts/gen-gles-trampolines.py` 作为前端垫片，修正部分系统应用（如小米天气）在顶点属性槽位与默认帧缓冲状态查询上的差异。
 - **本仓库对应文件**：
-  - [`src/elish618_gles_shim.c`](../src/elish618_gles_shim.c)
-  - [`src/gles2_exports.txt`](../src/gles2_exports.txt)
+  - [`src/graphics/elish618_gles_shim.c`](../src/graphics/elish618_gles_shim.c)
+  - [`src/graphics/gles2_exports.txt`](../src/graphics/gles2_exports.txt)
   - [`scripts/gen-gles-trampolines.py`](../scripts/gen-gles-trampolines.py)
 
 ---
@@ -103,7 +103,7 @@
 - **本仓库对应文件**：
   - [`src/aidl/`](../src/aidl/)
   - [`src/ashmem_elish/`](../src/ashmem_elish/)
-  - `src/elish618_*` 各用户态 HAL 实现
+  - `src/graphics/`、`src/composer3/`、`src/camera/` 和 `src/audio/` 下的用户态 HAL
 
 ---
 

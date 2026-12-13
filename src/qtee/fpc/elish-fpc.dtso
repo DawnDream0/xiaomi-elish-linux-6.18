@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/plugin/;
+
+/* K81A 原厂 fragment 130、131、133。只增补 L4C，不重新绑定
+ * 已在给其他设备供电的 PM8150L，也不动 Goodix 的 L10A。
+ */
+&apps_rsc {
+	regulators-fpc {
+		compatible = "qcom,pm8150l-rpmh-regulators";
+		qcom,pmic-id = "c";
+		vdd-l4-l5-l6-supply = <&vreg_bob>;
+
+		elish_fp_l4c: ldo4 {
+			regulator-name = "vreg_l4c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <3>;
+		};
+	};
+};
+
+&tlmm {
+	elish_fp_pins: fingerprint-state {
+		reset-pins {
+			pins = "gpio125";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		irq-pins {
+			pins = "gpio23";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+};
+
+&soc {
+	fingerprint_fpc {
+		compatible = "fpc,fpc1020";
+		pinctrl-names = "default";
+		pinctrl-0 = <&elish_fp_pins>;
+		reset-gpios = <&tlmm 125 1>;
+		irq-gpios = <&tlmm 23 0>;
+		fp_vdd_vreg-supply = <&elish_fp_l4c>;
+		wakeup-source;
+	};
+};
