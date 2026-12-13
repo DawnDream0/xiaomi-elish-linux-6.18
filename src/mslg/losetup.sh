@@ -35,6 +35,46 @@ mount_image() {
     printf '%s\n' "$mounted_loop"
 }
 
+qt_launcher_relpath() {
+    case "$1" in
+        zwcad2025) printf '%s\n' "ZWCADRUN.sh" ;;
+        apps) printf '%s\n' "net.cnki.cajviewer/files/bin/start.sh" ;;
+        *) return 1 ;;
+    esac
+}
+
+# 中望 CAD 与 CAJViewer 基于 Qt5 xcb 运行，XWAYLAND0 物理尺寸为 0mm，需显式开启高分屏自动缩放。
+apply_qt_hidpi_bind() {
+    name=$1
+    target=$2
+    rel=$(qt_launcher_relpath "$name") || return 0
+    launcher=$target/$rel
+    wrapper=/dev/msl/elish-qt-${name}.sh
+    [ -s "$launcher" ] || return 0
+    if mountpoint -q "$launcher" 2>/dev/null; then
+        return 0
+    fi
+    IFS= read -r shebang < "$launcher" || return 0
+    {
+        printf '%s\n' "$shebang"
+        printf '%s\n' 'export QT_AUTO_SCREEN_SCALE_FACTOR=0'
+        printf '%s\n' 'export QT_SCALE_FACTOR=2.5'
+        tail -n +2 "$launcher"
+    } > "$wrapper"
+    chmod 0755 "$wrapper"
+    mount -o bind "$wrapper" "$launcher"
+}
+
+remove_qt_hidpi_bind() {
+    name=$1
+    target=$2
+    rel=$(qt_launcher_relpath "$name") || return 0
+    launcher=$target/$rel
+    if mountpoint -q "$launcher" 2>/dev/null; then
+        umount "$launcher" || true
+    fi
+}
+
 rootfs=/data/vendor/rootfs
 case "${1:-}" in
     bootup)
@@ -50,6 +90,7 @@ case "${1:-}" in
             if [ -s "$image" ] && ! mountpoint -q "$target"; then
                 if loop=$(mount_image "$image" "$target"); then
                     setprop "vendor.mslg.mslg${name}img" "$loop"
+                    apply_qt_hidpi_bind "$name" "$target"
                 fi
             fi
         done
@@ -61,6 +102,7 @@ case "${1:-}" in
         property=vendor.mslg.mslg${name}img
         target=$rootfs/opt/$name
         previous=$(getprop "$property")
+        remove_qt_hidpi_bind "$name" "$target"
         if mountpoint -q "$target"; then
             umount "$target"
         fi
@@ -72,6 +114,7 @@ case "${1:-}" in
             setprop "$property" ""
         fi
         loop=$(mount_image "$rootfs/mslg${name}img" "$target")
+        apply_qt_hidpi_bind "$name" "$target"
         # 启动器在 90% 等待这个属性清空，此时 Linux 应用文件必须已经可读。
         setprop "$property" "$loop"
         setprop sys.install.optimg null
