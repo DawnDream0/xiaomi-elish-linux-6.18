@@ -40,6 +40,7 @@ jobs:
       - name: Build kernel and modules
         run: |
           chmod +x scripts/build-kernel.sh
+          mkdir -p firmware/novatek
           JOBS="$(nproc)" ./scripts/build-kernel.sh
 
       - name: Upload artifacts
