@@ -1,0 +1,66 @@
+name: Build enuma kernel (Linux 6.18.32)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [enuma-hyperos4]
+    paths:
+      - 'patches/**'
+      - 'src/kernel/**'
+      - 'src/ashmem_elish/**'
+      - 'src/dual_fuel_gauge/**'
+      - 'src/qtee/**'
+      - 'config/**'
+      - 'scripts/build-kernel.sh'
+      - 'deploy/Dockerfile'
+      - 'firmware/**'
+      - '.github/workflows/build-kernel.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Verify firmware blobs
+        run: |
+          test -s firmware/qcom/a650_sqe.fw
+          test -s firmware/qcom/a650_gmu.bin
+          test -s firmware/qcom/sm8250/xiaomi/elish/a650_zap.mbn
+          test -s firmware/qca/htbtfw20.tlv
+          test -s firmware/qca/htnv20.bin
+
+      - name: Build kernel and modules
+        run: |
+          chmod +x scripts/build-kernel.sh
+          JOBS="$(nproc)" ./scripts/build-kernel.sh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: enuma-kernel-image
+          path: |
+            dist/Image
+            dist/Image.gz
+            dist/config-6.18.32-elish
+            dist/kernelrelease.txt
+            dist/dtbs/**
+            dist/modules-*.tar.gz
+            dist/ashmem_linux.ko
+            dist/elish_dual_fg.ko
+            dist/qcomtee.ko
+            dist/nt36523_ts.ko
+            dist/v4l2-mem2mem.ko
+            dist/videobuf2-dma-contig.ko
+            dist/venus-core.ko
+            dist/venus-dec.ko
+            dist/venus-enc.ko
+          if-no-files-found: warn
+          retention-days: 14
