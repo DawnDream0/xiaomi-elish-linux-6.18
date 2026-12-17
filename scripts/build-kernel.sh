@@ -42,6 +42,7 @@ if [ ! -d "${ROOT_DIR}/firmware/qcom" ] || [ ! -d "${ROOT_DIR}/firmware/novatek"
 fi
 
 docker run --rm \
+  --env CROSS_COMPILE \
   ${SIGNING_ARGS[@]+"${SIGNING_ARGS[@]}"} \
   -v "${VOLUME_NAME}:/work" \
   -v "${ROOT_DIR}/build:/host-build" \
