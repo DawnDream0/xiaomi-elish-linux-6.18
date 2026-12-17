@@ -11,6 +11,6 @@ cp -a "$kernel/drivers/tee/qcomtee" /tmp/drivers/tee/
 patch -d /tmp -p1 --batch --forward --fuzz=0 < "$(dirname "$0")/elish-client.patch"
 cd /tmp/drivers/tee/qcomtee
 make -C "$kernel" O="$out" ARCH=arm64 M="$PWD" CONFIG_QCOMTEE=m KCFLAGS=-Werror -j6 modules
-strip --strip-debug qcomtee.ko
+"${CROSS_COMPILE:-}strip" --strip-debug qcomtee.ko
 "$out/scripts/sign-file" sha256 "$key" "$out/certs/signing_key.x509" qcomtee.ko
 cp qcomtee.ko "$result/"
