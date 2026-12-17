@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Xiaomi Mi Pad 5 Pro 5G (enuma)
+ *
+ * 基于上游 sm8250-xiaomi-enuma.dts（Dawid Wróbel）与
+ * xiaomi-elish-linux-6.18 工程的 elish-csot.dts 适配。
+ * enuma 只有一种屏幕（CSOT），因此不需要按面板拆分设备树。
+ */
+
+/dts-v1/;
+
+#include "sm8250-xiaomi-elish-common.dtsi"
+#include "sm8250-xiaomi-elish-audio.dtsi"
+#include "sm8250-xiaomi-elish-gpu.dtsi"
+#include "sm8250-xiaomi-elish-hall.dtsi"
+#include "sm8250-xiaomi-elish-refgen.dtsi"
+#include "sm8250-xiaomi-elish-touch.dtsi"
+
+/ {
+	model = "Xiaomi Mi Pad 5 Pro 5G";
+	compatible = "xiaomi,enuma", "xiaomi,elish", "qcom,sm8250";
+
+	/* 平台类型与 elish 不同；msm-id 沿用公共 dtsi。 */
+	qcom,board-id = <0x2e 0>;
+};
+
+&display_panel {
+	compatible = "xiaomi,enuma-csot-nt36523", "xiaomi,elish-csot-nt36523",
+		     "novatek,nt36523";
+	status = "okay";
+};
+
+&touchscreen {
+	/*
+	 * enuma 触控固件：打包时从 enuma 官方包提取 NT36523 固件，
+	 * 放到 /lib/firmware/novatek/nt36523-enuma.bin。
+	 */
+	firmware-name = "novatek/nt36523-enuma.bin";
+	status = "okay";
+};
+
+&wifi_0 {
+	/* enuma 的 QCA6390 板级校准数据变体 */
+	qcom,calibration-variant = "Xiaomi_Pad_5Pro_5G";
+};

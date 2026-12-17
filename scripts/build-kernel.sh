@@ -86,6 +86,10 @@ done
 
 # 显示与触控直接使用工程中的完整驱动，旧卷的补丁标记不能参与此目录的构建。
 cp -a /elish-kernel/. ./
+# enuma: 公共 elish dtsi 需要 wifi_0 标签，用于覆盖 enuma 的 Wi-Fi 校准变体
+grep -q 'wifi_0: wifi@0' arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi || sed -i 's/^\twifi@0 {/\twifi_0: wifi@0 {/' arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+# enuma: 在 dts Makefile 中注册 sm8250-xiaomi-enuma.dtb
+grep -q 'sm8250-xiaomi-enuma.dtb' arch/arm64/boot/dts/qcom/Makefile || sed -i '/sm8250-xiaomi-elish-csot.dtb/a dtb-\$(CONFIG_ARCH_QCOM) += sm8250-xiaomi-enuma.dtb' arch/arm64/boot/dts/qcom/Makefile
 
 if ! grep -Eq 'CONFIG_KEYBOARD_GPIO[)][[:space:]]*[+]=[[:space:]]*gpio_keys[.]o' drivers/input/keyboard/Makefile; then
   echo '错误: 工作卷的键盘 Makefile 缺少 gpio_keys.o，请使用默认卷或指定新的 VOLUME_NAME。' >&2
@@ -142,7 +146,7 @@ done
 echo '==> 开始编译 Image / Image.gz / elish DTB / modules (jobs=${JOBS})...'
 make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 Image Image.gz modules
 # 只给两块板追加符号表，保留 Kbuild 对复用总线的地址检查规则。
-make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 DTC_FLAGS_sm8250-xiaomi-elish-boe=-@ DTC_FLAGS_sm8250-xiaomi-elish-csot=-@ qcom/sm8250-xiaomi-elish-boe.dtb qcom/sm8250-xiaomi-elish-csot.dtb
+make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 DTC_FLAGS_sm8250-xiaomi-elish-boe=-@ DTC_FLAGS_sm8250-xiaomi-elish-csot=-@ DTC_FLAGS_sm8250-xiaomi-enuma=-@ qcom/sm8250-xiaomi-elish-boe.dtb qcom/sm8250-xiaomi-elish-csot.dtb qcom/sm8250-xiaomi-enuma.dtb
 
 # 旧版 0010 曾覆盖键盘 Makefile，只查 .config 无法发现驱动没有参与链接。
 for driver in input/keyboard/gpio_keys input/keyboard/elish_pogo_kb_mon power/supply/elish_chargepump_mon power/supply/elish_idtp9418_mon; do
@@ -212,12 +216,14 @@ cp \"\${OUT}/arch/arm64/boot/Image.gz\" /host-dist/Image.gz
 # 保留已有 ABL 适配版 DTB，普通 DTB 重新构建后须通过 patch-elish-dtb-for-abl.py 生成适配版。
 cp \"\${OUT}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-boe.dtb\" /host-dist/dtbs/
 cp \"\${OUT}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-csot.dtb\" /host-dist/dtbs/
+cp \"\${OUT}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-enuma.dtb\" /host-dist/dtbs/
 cp \"\${OUT}/.config\" /host-dist/config-6.18.32-elish
 for module in \"\${staged_modules[@]}\"; do
   cp \"\${module}\" /host-dist/
 done
 cat \"\${OUT}/arch/arm64/boot/Image.gz\" \"\${OUT}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-csot.dtb\" > /host-dist/Image.gz-dtb-csot
 cat \"\${OUT}/arch/arm64/boot/Image.gz\" \"\${OUT}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-boe.dtb\" > /host-dist/Image.gz-dtb-boe
+cat \"\${OUT}/arch/arm64/boot/Image.gz\" \"\${OUT}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-enuma.dtb\" > /host-dist/Image.gz-dtb-enuma
 tar -C \"\${MOD_STAGE}\" -czf /host-dist/modules-\${KREL}.tar.gz lib/modules
 echo \"\${KREL}\" > /host-dist/kernelrelease.txt
 echo '==> 内核编译完成!'
