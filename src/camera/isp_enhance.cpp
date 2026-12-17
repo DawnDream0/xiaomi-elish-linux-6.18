@@ -52,7 +52,7 @@ static inline void apply_awb_ccm_gamma(int32_t r10, int32_t g10, int32_t b10,
  * 在 R/B 像素位置利用水平与垂直二阶拉普拉斯梯度自适应选择插值方向，消除文字与线条拉链伪影。
  */
 void demosaic_fullres_bayer10p(const uint8_t *raw, uint32_t raw_stride,
-                               uint32_t raw_w, uint32_t raw_h, bool is_bggr,
+                               uint32_t raw_w, uint32_t raw_h, bool is_bggr, bool swap_rb,
                                const IspState &isp, std::vector<uint8_t> &rgb_out) {
     if (!raw || raw_w < 8 || raw_h < 8) return;
     const uint8_t *lut = get_isp_gamma_lut();
@@ -140,6 +140,7 @@ void demosaic_fullres_bayer10p(const uint8_t *raw, uint32_t raw_stride,
                 }
             }
 
+            if (swap_rb) std::swap(r10, b10);
             apply_awb_ccm_gamma(r10, g10, b10, rg_q8, bg_q8, lut, dst + (size_t)x * 3);
         }
     }

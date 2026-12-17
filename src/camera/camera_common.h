@@ -73,6 +73,7 @@ struct SensorSpec {
     uint8_t meta_facing;     /* ACAMERA_LENS_FACING_BACK=1, FRONT=0 */
     int default_orientation; /* 相对平板竖屏自然方向的顺时针角度 */
     int default_flip;        /* 默认翻转掩码：bit0=水平镜像，bit1=垂直翻转 */
+    bool swap_rb;            /* OV50C40 Rockchip 表实际输出 GBRG，按 GRBG 解马赛克后交换 R/B */
     uint32_t raw_width;
     uint32_t raw_height;
     uint32_t mbus_code;
@@ -83,22 +84,27 @@ struct SensorSpec {
     float phys_h_mm;
 };
 
-inline const SensorSpec kSensorSpecs[2] = {
+inline constexpr int kNumCameras = 3;
+
+/* 顺序：0=后置主摄 OV50C40，1=前置 OV8856，2=后置副摄 HI556 */
+inline const SensorSpec kSensorSpecs[kNumCameras] = {
     {
         .cam_id = 0,
+        /* 内核中用 ov13b10 驱动槽位承载 OV50C40 代码，OF 兼容与实体名仍为 ov13b10 */
         .chip_match = "ov13b10",
         .hal_facing = CAMERA_FACING_BACK,
         .meta_facing = ACAMERA_LENS_FACING_BACK,
         .default_orientation = 90,
         .default_flip = 0,
-        .raw_width = 4208,
-        .raw_height = 3120,
+        .swap_rb = true,
+        .raw_width = 4096,
+        .raw_height = 3072,
         .mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
         .v4l2_pixfmt = V4L2_PIX_FMT_SGRBG10P,
         .csid_index = 0,
         .focal_length = 3.50f,
-        .phys_w_mm = 4.71f,
-        .phys_h_mm = 3.49f,
+        .phys_w_mm = 5.60f,
+        .phys_h_mm = 4.20f,
     },
     {
         .cam_id = 1,
@@ -108,6 +114,7 @@ inline const SensorSpec kSensorSpecs[2] = {
         .default_orientation = 270,
         /* 主线 ov8856.c 寄存器 0x3820/0x3821 与 elish 原厂模组配置相差 180°，默认开启 H+V 翻转 */
         .default_flip = 3,
+        .swap_rb = false,
         .raw_width = 3280,
         .raw_height = 2464,
         .mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
@@ -116,6 +123,23 @@ inline const SensorSpec kSensorSpecs[2] = {
         .focal_length = 2.65f,
         .phys_w_mm = 3.67f,
         .phys_h_mm = 2.76f,
+    },
+    {
+        .cam_id = 2,
+        .chip_match = "hi556",
+        .hal_facing = CAMERA_FACING_BACK,
+        .meta_facing = ACAMERA_LENS_FACING_BACK,
+        .default_orientation = 90,
+        .default_flip = 0,
+        .swap_rb = false,
+        .raw_width = 2592,
+        .raw_height = 1944,
+        .mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10,
+        .v4l2_pixfmt = V4L2_PIX_FMT_SGRBG10P,
+        .csid_index = 0,
+        .focal_length = 2.20f,
+        .phys_w_mm = 3.60f,
+        .phys_h_mm = 2.70f,
     },
 };
 
@@ -206,7 +230,7 @@ struct ElishCameraDevice {
 };
 
 extern std::mutex g_hal_mtx;
-extern MediaGraphRoute g_routes[2];
+extern MediaGraphRoute g_routes[kNumCameras];
 void ensure_probed_locked(bool build_meta = false);
 
 /* jpeg_encoder.cpp */
@@ -223,7 +247,7 @@ bool encode_rgb_to_jpeg_blob(const std::vector<uint8_t> &rgb, uint32_t rgb_w, ui
 /* media_topology.cpp */
 std::string find_flash_led_brightness_path(int *out_torch_val = nullptr);
 bool write_flash_torch_hw(bool enabled);
-bool probe_camss_routes(MediaGraphRoute routes[2]);
+bool probe_camss_routes(MediaGraphRoute routes[kNumCameras]);
 void stop_v4l2_pipeline(ElishCameraDevice *dev);
 void set_vcm_focus_dac(ElishCameraDevice *dev, int32_t dac);
 bool start_v4l2_pipeline(ElishCameraDevice *dev);
@@ -232,12 +256,12 @@ bool start_v4l2_pipeline(ElishCameraDevice *dev);
 const uint8_t *get_isp_gamma_lut();
 void init_sensor_ae_controls(int sensor_fd, IspState &isp);
 void unpack_and_isp_bayer10p(const uint8_t *raw, uint32_t raw_stride,
-                             uint32_t raw_w, uint32_t raw_h, bool is_bggr,
+                             uint32_t raw_w, uint32_t raw_h, bool is_bggr, bool swap_rb,
                              IspState &isp, std::vector<uint8_t> &rgb_out,
                              uint32_t &out_w, uint32_t &out_h,
                              int sensor_subdev_fd);
 void demosaic_fullres_bayer10p(const uint8_t *raw, uint32_t raw_stride,
-                               uint32_t raw_w, uint32_t raw_h, bool is_bggr,
+                               uint32_t raw_w, uint32_t raw_h, bool is_bggr, bool swap_rb,
                                const IspState &isp, std::vector<uint8_t> &rgb_out);
 void sharpen_rgb_luma(std::vector<uint8_t> &rgb, uint32_t w, uint32_t h, int strength_q4);
 bool poll_and_isp_frame(ElishCameraDevice *dev, bool need_fullres_still,

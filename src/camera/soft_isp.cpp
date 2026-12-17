@@ -57,7 +57,7 @@ void init_sensor_ae_controls(int sensor_fd, IspState &isp) {
 }
 
 void unpack_and_isp_bayer10p(const uint8_t *raw, uint32_t raw_stride,
-                             uint32_t raw_w, uint32_t raw_h, bool is_bggr,
+                             uint32_t raw_w, uint32_t raw_h, bool is_bggr, bool swap_rb,
                              IspState &isp, std::vector<uint8_t> &rgb_out,
                              uint32_t &out_w, uint32_t &out_h,
                              int sensor_subdev_fd) {
@@ -104,6 +104,7 @@ void unpack_and_isp_bayer10p(const uint8_t *raw, uint32_t raw_stride,
                     r10 = c11;
                 }
 
+                if (swap_rb) std::swap(r10, b10);
                 int32_t rl = std::max(0, r10 - 64);
                 int32_t gl = std::max(0, g10 - 64);
                 int32_t bl = std::max(0, b10 - 64);
@@ -351,11 +352,11 @@ bool poll_and_isp_frame(ElishCameraDevice *dev, bool need_fullres_still,
             const auto *raw = static_cast<const uint8_t *>(dev->v4l2_bufs[vbuf.index].addr);
             bool is_bggr = (dev->raw_pixfmt == V4L2_PIX_FMT_SBGGR10P);
             unpack_and_isp_bayer10p(raw, dev->raw_stride, rw, rh,
-                                    is_bggr, dev->isp, rgb_frame, rgb_w, rgb_h, dev->sensor_fd);
+                                    is_bggr, spec.swap_rb, dev->isp, rgb_frame, rgb_w, rgb_h, dev->sensor_fd);
             if (need_fullres_still) {
                 still_w = rw;
                 still_h = rh;
-                demosaic_fullres_bayer10p(raw, dev->raw_stride, rw, rh, is_bggr, dev->isp, still_rgb);
+                demosaic_fullres_bayer10p(raw, dev->raw_stride, rw, rh, is_bggr, spec.swap_rb, dev->isp, still_rgb);
             }
             ioctl(dev->video_fd, VIDIOC_QBUF, &vbuf);
             return true;
@@ -373,7 +374,7 @@ bool render_rgb_to_stream(int cam_id, const elish618_native_handle_t *eh,
     uint32_t h = stream->height;
     char flip_key[64];
     snprintf(flip_key, sizeof(flip_key), "persist.elish618.cam%d.flip", cam_id);
-    int def_flip = (cam_id >= 0 && cam_id < 2) ? kSensorSpecs[cam_id].default_flip : 0;
+    int def_flip = (cam_id >= 0 && cam_id < kNumCameras) ? kSensorSpecs[cam_id].default_flip : 0;
     int flip_mask = get_prop_int(flip_key, def_flip);
     bool flip_h = (flip_mask & 1) != 0;
     bool flip_v = (flip_mask & 2) != 0;

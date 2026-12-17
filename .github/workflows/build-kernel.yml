@@ -7,11 +7,13 @@ on:
     paths:
       - 'patches/**'
       - 'src/kernel/**'
+      - 'src/camera/**'
       - 'src/ashmem_elish/**'
       - 'src/dual_fuel_gauge/**'
       - 'src/qtee/**'
       - 'config/**'
       - 'scripts/build-kernel.sh'
+      - 'scripts/patch-elish-dtb-for-abl.py'
       - 'deploy/Dockerfile'
       - 'firmware/**'
       - '.github/workflows/build-kernel.yml'
@@ -43,16 +45,24 @@ jobs:
           mkdir -p firmware/novatek
           JOBS="$(nproc)" ./scripts/build-kernel.sh
 
+      - name: Patch enuma DTB for ABL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler
+          python3 scripts/patch-elish-dtb-for-abl.py --in dist/dtbs/sm8250-xiaomi-enuma.dtb --out dist/sm8250-xiaomi-enuma-abl.dtb
+          ls -l dist/sm8250-xiaomi-enuma-abl.dtb
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: enuma-kernel-image
+          name: enuma-camera-kernel-v3
           path: |
             dist/Image
             dist/Image.gz
             dist/config-6.18.32-elish
             dist/kernelrelease.txt
             dist/dtbs/**
+            dist/sm8250-xiaomi-enuma-abl.dtb
             dist/modules-*.tar.gz
             dist/ashmem_linux.ko
             dist/elish_dual_fg.ko

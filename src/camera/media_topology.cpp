@@ -193,7 +193,7 @@ bool write_flash_torch_hw(bool enabled) {
     return wr > 0;
 }
 
-bool probe_camss_routes(MediaGraphRoute routes[2]) {
+bool probe_camss_routes(MediaGraphRoute routes[kNumCameras]) {
     for (int m = 0; m < 8; ++m) {
         char mpath[32];
         snprintf(mpath, sizeof(mpath), "/dev/media%d", m);
@@ -242,7 +242,7 @@ bool probe_camss_routes(MediaGraphRoute routes[2]) {
             return 0;
         };
 
-        for (int cid = 0; cid < 2; ++cid) {
+        for (int cid = 0; cid < kNumCameras; ++cid) {
             const SensorSpec &spec = kSensorSpecs[cid];
             const media_v2_entity *sensor_ent = find_ent_by_name(spec.chip_match);
             if (!sensor_ent) continue;
@@ -294,7 +294,8 @@ bool probe_camss_routes(MediaGraphRoute routes[2]) {
             }
         }
         close(mfd);
-        return routes[0].valid || routes[1].valid;
+        for (int i = 0; i < kNumCameras; ++i) { if (routes[i].valid) return true; }
+        return false;
     }
     return false;
 }

@@ -68,7 +68,7 @@ void _ZN7android8hardware6camera6common4V1_06helper14HandleImporter10freeBufferE
 namespace elish_cam {
 
 std::mutex g_hal_mtx;
-MediaGraphRoute g_routes[2];
+MediaGraphRoute g_routes[kNumCameras];
 
 namespace {
 
@@ -79,7 +79,7 @@ static void elish_camhal_clear_preload(void) {
 }
 
 static bool g_probed = false;
-static camera_metadata_t *g_static_meta[2] = {nullptr, nullptr};
+static camera_metadata_t *g_static_meta[kNumCameras] = {};
 static const camera_module_callbacks_t *g_module_callbacks = nullptr;
 static bool g_ext_torch_enabled = false;
 static int g_cam0_open_count = 0;
@@ -87,11 +87,15 @@ static int g_cam0_open_count = 0;
 } // namespace
 
 void ensure_probed_locked(bool build_meta) {
-    if (!g_routes[0].valid || !g_routes[1].valid) {
+    bool need_probe = false;
+    for (int i = 0; i < kNumCameras; ++i) {
+        if (!g_routes[i].valid) need_probe = true;
+    }
+    if (need_probe) {
         probe_camss_routes(g_routes);
     }
     if (build_meta) {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kNumCameras; ++i) {
             if (!g_static_meta[i]) {
                 g_static_meta[i] = build_static_characteristics(i);
             }
@@ -343,11 +347,11 @@ static int hal3_device_close(hw_device_t *hw_dev) {
 static int mod_get_number_of_cameras(void) {
     std::lock_guard<std::mutex> lk(g_hal_mtx);
     ensure_probed_locked(false);
-    return 2;
+    return kNumCameras;
 }
 
 static int mod_get_camera_info(int camera_id, struct camera_info *info) {
-    if (camera_id < 0 || camera_id >= 2 || !info) return -EINVAL;
+    if (camera_id < 0 || camera_id >= kNumCameras || !info) return -EINVAL;
     std::lock_guard<std::mutex> lk(g_hal_mtx);
     ensure_probed_locked(true);
 
@@ -412,8 +416,8 @@ static int mod_init(void) {
     std::lock_guard<std::mutex> lk(g_hal_mtx);
     ensure_probed_locked();
     (void)g_probed;
-    ALOGI("elish618 mainline Camera HAL3 initialized (cam0_ready=%d cam1_ready=%d)",
-          g_routes[0].valid ? 1 : 0, g_routes[1].valid ? 1 : 0);
+    ALOGI("elish618 mainline Camera HAL3 initialized (cam0_ready=%d cam1_ready=%d cam2_ready=%d)",
+          g_routes[0].valid ? 1 : 0, g_routes[1].valid ? 1 : 0, g_routes[2].valid ? 1 : 0);
     return 0;
 }
 
@@ -421,7 +425,7 @@ static int mod_device_open(const hw_module_t *module, const char *id, hw_device_
     if (!id || !device) return -EINVAL;
     char *end = nullptr;
     long cam_id = strtol(id, &end, 10);
-    if (end == id || *end != '\0' || cam_id < 0 || cam_id >= 2) return -EINVAL;
+    if (end == id || *end != '\0' || cam_id < 0 || cam_id >= kNumCameras) return -EINVAL;
 
     if (cam_id == 0) {
         const camera_module_callbacks_t *cb = nullptr;

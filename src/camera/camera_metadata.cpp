@@ -212,14 +212,19 @@ camera_metadata_t *build_static_characteristics(int cam_id) {
         {1280, 960},  {1280, 720},  {960, 720},   {640, 480},   {320, 240}
     };
     const Res rear_blob_sizes[] = {
-        {4208, 3120}, {4160, 3120}, {4000, 3000}, {3840, 2160}, {3264, 2448},
-        {2560, 1920}, {2560, 1440}, {1920, 1440}, {1920, 1080}, {1600, 1200},
-        {1440, 1080}, {1280, 960},  {1280, 720},  {960, 720},   {640, 480}, {320, 240}
+        {4096, 3072}, {4000, 3000}, {3840, 2160}, {3264, 2448}, {2560, 1920},
+        {2560, 1440}, {1920, 1440}, {1920, 1080}, {1600, 1200}, {1440, 1080},
+        {1280, 960},  {1280, 720},  {960, 720},   {640, 480},   {320, 240}
     };
     const Res front_blob_sizes[] = {
         {3280, 2464}, {3264, 2448}, {2560, 1920}, {2560, 1440}, {1920, 1440},
         {1920, 1080}, {1600, 1200}, {1440, 1080}, {1280, 960},  {1280, 720},
         {960, 720},   {640, 480},   {320, 240}
+    };
+    const Res aux_blob_sizes[] = {
+        {2592, 1944}, {2560, 1920}, {2560, 1440}, {1920, 1440}, {1920, 1080},
+        {1600, 1200}, {1440, 1080}, {1280, 960},  {1280, 720},  {960, 720},
+        {640, 480},   {320, 240}
     };
     const int32_t yuv_fmts[] = {HAL_PF_IMPLEMENTATION_DEFINED, HAL_PF_YCBCR_420_888};
 
@@ -234,10 +239,13 @@ camera_metadata_t *build_static_characteristics(int cam_id) {
             stall_durs.insert(stall_durs.end(), {fmt, s.w, s.h, 0LL});
         }
     }
-    const Res *blob_list = (cam_id == 0) ? rear_blob_sizes : front_blob_sizes;
+    const Res *blob_list = (cam_id == 0) ? rear_blob_sizes
+                           : (cam_id == 1) ? front_blob_sizes : aux_blob_sizes;
     size_t blob_cnt = (cam_id == 0)
         ? (sizeof(rear_blob_sizes) / sizeof(rear_blob_sizes[0]))
-        : (sizeof(front_blob_sizes) / sizeof(front_blob_sizes[0]));
+        : (cam_id == 1)
+        ? (sizeof(front_blob_sizes) / sizeof(front_blob_sizes[0]))
+        : (sizeof(aux_blob_sizes) / sizeof(aux_blob_sizes[0]));
     for (size_t i = 0; i < blob_cnt; ++i) {
         const auto &s = blob_list[i];
         int64_t dur = (s.w > 2560) ? 66666666LL : 33333333LL;
@@ -279,7 +287,7 @@ camera_metadata_t *build_static_characteristics(int cam_id) {
     add_i32(ACAMERA_SYNC_MAX_LATENCY, {ACAMERA_SYNC_MAX_LATENCY_UNKNOWN});
 
     /* 写入小米相机角色 ID (0 = 后置主摄, 1 = 前置相机) 及基础能力 Vendor Tag，放行 MiuiCamera 启动校验 */
-    int32_t role_id = (cam_id == 0) ? 0 : 1;
+    int32_t role_id = (spec.meta_facing == ACAMERA_LENS_FACING_BACK) ? 0 : 1;
     add_i32(ELISH_VTAG_ROLE_CAMERA_ID, {role_id});
     add_i32(ELISH_VTAG_ROLE_CAMERA_IDS, {role_id});
     add_u8(ELISH_VTAG_XIAOMI_VIDEO_STAB, {0});
