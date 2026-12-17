@@ -723,6 +723,14 @@ static const struct ov50c40_reg mode_4096x3072_regs[] = {
 };
 
 /* Configurations for supported link frequencies */
+static const char * const ov50c40_test_pattern_menu[] = {
+	"Disabled",
+	"Vertical Color Bar Type 1",
+	"Vertical Color Bar Type 2",
+	"Vertical Color Bar Type 3",
+	"Vertical Color Bar Type 4"
+};
+
 #define OV50C40_LINK_FREQ_600MHZ	600000000ULL
 #define OV50C40_LINK_FREQ_INDEX_0	0
 
