@@ -2,6 +2,15 @@
 # 在区分大小写的 Docker Linux 卷中编译小米平板 5 Pro (elish) 的 Linux 6.18.32 内核
 set -euo pipefail
 
+# 在 x86_64 构建机上自动使用 aarch64 交叉编译器；ARM64 主机继续用原生 gcc。
+if [ -z "${CROSS_COMPILE+x}" ]; then
+  case "$(uname -m)" in
+    aarch64|arm64) CROSS_COMPILE= ;;
+    *) CROSS_COMPILE=aarch64-linux-gnu- ;;
+  esac
+fi
+export CROSS_COMPILE
+
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_NAME="${IMAGE_NAME:-elish-kernel-builder:arm64}"
 # 旧卷有已应用 0010 的标记，但键盘 Makefile 可能只剩 Pogo 键盘一行。

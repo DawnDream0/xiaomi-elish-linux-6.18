@@ -18,6 +18,7 @@ RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; 
     flex \
     g++ \
     gcc \
+    gcc-aarch64-linux-gnu \
     kmod \
     libelf-dev \
     libssl-dev \
