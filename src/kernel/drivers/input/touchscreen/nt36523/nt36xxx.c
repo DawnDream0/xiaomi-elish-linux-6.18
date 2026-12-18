@@ -25,6 +25,10 @@
 
 #include "nt36xxx.h"
 
+static int nvt_pen_dump = 40;
+module_param(nvt_pen_dump, int, 0664);
+MODULE_PARM_DESC(nvt_pen_dump, "dump first N touch/pen packets raw");
+
 /* K81A 只有一组级联控制器。Novatek 下载器、触摸和笔共用这个 SPI 端口。 */
 struct nvt_ts_data *ts;
 static u32 SWRST_N8_ADDR, SPI_RD_FAST_ADDR;
@@ -433,6 +437,16 @@ static irqreturn_t nvt_irq(int irq, void *data)
 	if (sum) {
 		dev_warn_ratelimited(&ts->client->dev, "invalid packet checksum\n");
 		goto done;
+	}
+
+	if (nvt_pen_dump > 0) {
+		char hx[3 * 81];
+		int k;
+
+		nvt_pen_dump--;
+		for (k = 1; k <= 79; k++)
+			sprintf(hx + (k - 1) * 3, "%02x ", packet[k]);
+		dev_info(&ts->client->dev, "pkt(%d): %s\n", nvt_pen_dump, hx);
 	}
 
 	if (ts->mode == NVT_ACTIVE) {
