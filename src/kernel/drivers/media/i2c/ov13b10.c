@@ -122,7 +122,6 @@ struct ov50c40_mode {
 /* 4208x3120 needs 1120Mbps/lane, 4 lanes */
 /* Official enuma OV50C40 4096x3072 30fps C-PHY table (19.2MHz XVCLK) */
 static const struct ov50c40_reg mode_4096x3072_regs[] = {
-	{ 0x0103, 0x01 },
 	{ 0x0102, 0x01 },
 	{ 0x0301, 0xc0 },
 	{ 0x0304, 0x01 },
