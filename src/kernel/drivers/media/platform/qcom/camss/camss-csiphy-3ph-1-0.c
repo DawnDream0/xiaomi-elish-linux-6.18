@@ -1067,6 +1067,9 @@ static void csiphy_sm8250_cphy_enable(struct csiphy_device *csiphy,
 			lane_enable |= BIT((i << 1) + 1);
 	}
 
+	pr_info("camss-csiphy: SM8250 C-PHY enable link_freq=%lld timer_clk=%lu settle=%u lane_mask=%#x lane_enable=%#x\n",
+		link_freq, csiphy->timer_clk_rate, settle_cnt, lane_mask, lane_enable);
+
 	writel_relaxed(lane_enable, csiphy->base +
 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
 	writel_relaxed(0x01, csiphy->base +
