@@ -55,7 +55,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: enuma-camera-kernel-v3
+          name: enuma-camera-kernel-v4
           path: |
             dist/Image
             dist/Image.gz
@@ -67,6 +67,8 @@ jobs:
             dist/ashmem_linux.ko
             dist/elish_dual_fg.ko
             dist/qcomtee.ko
+            dist/elish_qseecom.ko
+            dist/elish_fpc.ko
             dist/nt36523_ts.ko
             dist/v4l2-mem2mem.ko
             dist/videobuf2-dma-contig.ko

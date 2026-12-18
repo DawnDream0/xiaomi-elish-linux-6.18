@@ -197,6 +197,24 @@ build_external_module ashmem_elish ashmem_linux
 build_external_module dual_fuel_gauge elish_dual_fg
 # 原厂 5.2 固件使用旧版注册协议。保持系统其余 SCM 客户端的内存配置不变。
 bash /src/qtee/build.sh \"\${SRC}\" \"\${OUT}\" \"\${SIGNING_KEY}\" /work
+# 手写 QTEE 适配模块(elish_qseecom / elish_fpc)必须使用本次内核同一密钥重签，
+# 否则在 MODULE_SIG_FORCE 下会被拒绝并导致无法解密 userdata、卡开机 Logo。
+build_adapter_module() {
+  local name=\$1
+  local dir=/tmp/\$name
+  local module=\$dir/elish_\$name.ko
+  rm -rf \"\$dir\"
+  cp -R /src/qtee/\$name \"\$dir\"
+  if [ \"\$name\" = fpc ]; then
+    dtc -I dts -O dtb -o \"\$dir/elish-fpc.dtbo\" \"\$dir/elish-fpc.dtso\"
+  fi
+  make -j${JOBS} -C \"\${SRC}\" O=\"\${OUT}\" ARCH=arm64 M=\"\$dir\" KCFLAGS=-Werror modules
+  \${CROSS_COMPILE:-aarch64-linux-gnu-}strip --strip-debug \"\$module\"
+  \"\${OUT}/scripts/sign-file\" sha256 \"\${SIGNING_KEY}\" \"\${OUT}/certs/signing_key.x509\" \"\$module\"
+  cp \"\$module\" /work/
+}
+build_adapter_module qseecom
+build_adapter_module fpc
 if [ -z \"\${ELISH_SIGNING_KEY:-}\" ]; then
   wipe_signing_key
   trap - EXIT
@@ -213,6 +231,8 @@ staged_modules=(
   /work/ashmem_elish-build/ashmem_linux.ko
   /work/dual_fuel_gauge-build/elish_dual_fg.ko
   /work/qcomtee.ko
+  /work/elish_qseecom.ko
+  /work/elish_fpc.ko
 )
 for module in \"\${staged_modules[@]}\"; do
   if [ ! -f \"\${module}\" ] || ! tail -c 28 \"\${module}\" | cmp -s - <(printf '%s\n' '~Module signature appended~'); then
