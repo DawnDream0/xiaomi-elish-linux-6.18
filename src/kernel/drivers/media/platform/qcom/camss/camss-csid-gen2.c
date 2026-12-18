@@ -176,6 +176,8 @@
 static struct csid_device *csid_dbg_dev;
 static bool csid_dbg_active;
 static int csid_lane_override = -1;
+static u32 csid_isr_or;
+static u32 csid_isr_cnt;
 static int csid_phytype_override = -1;
 static unsigned int csid_log_count;
 static u32 csid_last_rx_status;
@@ -207,8 +209,13 @@ static ssize_t csid_dbg_read(struct file *file, char __user *ubuf,
 				"csid: active=%d top=%#x rx=%#x last_rx=%#x cfg0=%#x cfg1=%#x rdi0=%#x lane_ovr=%d phytype_ovr=%d logs=%u\n",
 				csid_dbg_active, csid_snap_top, csid_snap_rx,
 				csid_last_rx_status, csid_snap_cfg0, csid_snap_cfg1,
-				csid_snap_rdi0, csid_lane_override,
-				csid_phytype_override, csid_log_count);
+				csid_snap_rdi0, csid_lane_override, csid_phytype_override,
+				csid_log_count);
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				"csid: isor=%#x isr_cnt=%u rdi0cfg0=%#x en_vc=%#x\n",
+				csid_isr_or, csid_isr_cnt,
+				readl_relaxed(csid->base + CSID_RDI_CFG0(0)),
+				csid->phy.en_vc);
 	}
 
 	if (len > count)
@@ -224,7 +231,7 @@ static ssize_t csid_dbg_write(struct file *file, const char __user *ubuf,
 {
 	char kbuf[64];
 	int n = min_t(size_t, count, sizeof(kbuf) - 1);
-	int v;
+	int v, v2;
 	unsigned int addr, val;
 
 	if (copy_from_user(kbuf, ubuf, n))
@@ -237,14 +244,29 @@ static ssize_t csid_dbg_write(struct file *file, const char __user *ubuf,
 	} else if (sscanf(kbuf, "phy %i", &v) == 1) {
 		csid_phytype_override = v;
 		pr_info("camss-csid: phytype_override=%d\n", v);
+	} else if (sscanf(kbuf, "pack %i %i", &v, &v2) == 2) {
+		if (csid_dbg_dev && csid_dbg_active) {
+			struct csid_device *csid = csid_dbg_dev;
+			u32 cfg = readl_relaxed(csid->base + CSID_RDI_CFG0(0));
+
+			cfg &= ~(((u32)0x3f) << RDI_CFG0_DATA_TYPE);
+			cfg &= ~(((u32)0x3) << RDI_CFG0_VIRTUAL_CHANNEL);
+			cfg |= ((u32)(v & 0x3f)) << RDI_CFG0_DATA_TYPE;
+			cfg |= ((u32)(v2 & 0x3)) << RDI_CFG0_VIRTUAL_CHANNEL;
+			writel_relaxed(cfg, csid->base + CSID_RDI_CFG0(0));
+			pr_info("camss-csid: pack dt=%#x vc=%d -> rdi0cfg0=%#x
+",
+				v, v2, cfg);
+		}
 	} else if (sscanf(kbuf, "w %x %x", &addr, &val) == 2) {
-		if (csid_dbg_dev && csid_dbg_active &&
-		    (addr == 0x100 || addr == 0x104)) {
+		if (csid_dbg_dev && csid_dbg_active && addr < 0x400) {
 			writel_relaxed(val, csid_dbg_dev->base + addr);
 			pr_info("camss-csid: live write %#x=%#x\n", addr, val);
 		}
 	} else if (sscanf(kbuf, "clrlog %i", &v) == 1) {
 		csid_log_count = 0;
+		csid_isr_or = 0;
+		csid_isr_cnt = 0;
 	}
 	return count;
 }
@@ -486,6 +508,11 @@ static irqreturn_t csid_isr(int irq, void *dev)
 	reset_done = val & BIT(TOP_IRQ_STATUS_RESET_DONE);
 
 	val = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
+	if (csid == csid_dbg_dev) {
+		csid_isr_or |= val;
+		if (val)
+			csid_isr_cnt++;
+	}
 	if (val && csid == csid_dbg_dev) {
 		csid_snap_rx = val;
 		csid_last_rx_status = val;
