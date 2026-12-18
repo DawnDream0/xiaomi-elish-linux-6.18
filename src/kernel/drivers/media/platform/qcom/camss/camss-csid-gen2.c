@@ -193,12 +193,14 @@ static ssize_t csid_dbg_read(struct file *file, char __user *ubuf,
 	if (!csid_dbg_dev) {
 		len = scnprintf(buf, sizeof(buf), "csid: no device\n");
 	} else {
+		struct csid_device *csid = csid_dbg_dev;
+
 		if (csid_dbg_active) {
-			csid_snap_top = readl_relaxed(csid_dbg_dev->base + CSID_TOP_IRQ_STATUS);
-			csid_snap_rx = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RX_IRQ_STATUS);
-			csid_snap_cfg0 = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RX_CFG0);
-			csid_snap_cfg1 = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RX_CFG1);
-			csid_snap_rdi0 = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RDIN_IRQ_STATUS(0));
+			csid_snap_top = readl_relaxed(csid->base + CSID_TOP_IRQ_STATUS);
+			csid_snap_rx = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
+			csid_snap_cfg0 = readl_relaxed(csid->base + CSID_CSI2_RX_CFG0);
+			csid_snap_cfg1 = readl_relaxed(csid->base + CSID_CSI2_RX_CFG1);
+			csid_snap_rdi0 = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(0));
 			csid_last_rx_status = csid_snap_rx;
 		}
 		len = scnprintf(buf, sizeof(buf),
