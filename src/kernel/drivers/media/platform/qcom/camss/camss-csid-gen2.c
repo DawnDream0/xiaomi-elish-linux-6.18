@@ -254,9 +254,7 @@ static ssize_t csid_dbg_write(struct file *file, const char __user *ubuf,
 			cfg |= ((u32)(v & 0x3f)) << RDI_CFG0_DATA_TYPE;
 			cfg |= ((u32)(v2 & 0x3)) << RDI_CFG0_VIRTUAL_CHANNEL;
 			writel_relaxed(cfg, csid->base + CSID_RDI_CFG0(0));
-			pr_info("camss-csid: pack dt=%#x vc=%d -> rdi0cfg0=%#x
-",
-				v, v2, cfg);
+			pr_info("camss-csid: pack dt=%#x vc=%d -> rdi0cfg0=%#x\n", v, v2, cfg);
 		}
 	} else if (sscanf(kbuf, "w %x %x", &addr, &val) == 2) {
 		if (csid_dbg_dev && csid_dbg_active && addr < 0x400) {
