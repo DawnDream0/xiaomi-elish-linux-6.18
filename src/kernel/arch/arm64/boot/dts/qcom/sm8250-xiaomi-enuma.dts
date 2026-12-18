@@ -47,7 +47,9 @@
  * enuma 相机扩展：
  *   主摄 OV50C40 继续使用 0005 补丁的 cci0/GPIO94/GPIO93 节点，
  *   仅把链路频率改为 19.2MHz XVCLK 下实际得到的 600MHz（Rockchip 24MHz 表 x0.8）。
- *   后置副摄 HI556：csiphy0 / cci1_i2c1@20 / MCLK2(GPIO96) / RESET2(GPIO26)。
+ *   后置副摄 HI556（按官方 enuma-sm8250-camera-sensor-mtp.dtsi）：
+ *   csiphy0 / cci0_i2c1@20 (cci-master 1) / MCLK1(GPIO95) / RESET(GPIO26) /
+ *   VIO=PM8150A L1 / VANA=L3P(2.8V) / VDIG=PM8150A L2(1.2V)。
  */
 &ov13b10_ep {
 	link-frequencies = /bits/ 64 <600000000>;
@@ -65,7 +67,7 @@
 	};
 };
 
-&cci1_i2c1 {
+&cci0_i2c1 {
 	camera@20 {
 		compatible = "hynix,hi556";
 		reg = <0x20>;
@@ -74,15 +76,15 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_rear_aux_default>;
 
-		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
 		clock-names = "clk";
-		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
 		assigned-clock-rates = <19200000>;
 		power-domains = <&camcc TITAN_TOP_GDSC>;
 
 		dovdd-supply = <&vreg_l1c_1p8>;
-		avdd-supply = <&vreg_l7p_2p8>;
-		dvdd-supply = <&vreg_l2p_1p2>;
+		avdd-supply = <&vreg_l3p>;
+		dvdd-supply = <&vreg_l2p>;
 
 		orientation = <1>;
 		rotation = <90>;
@@ -100,7 +102,7 @@
 &tlmm {
 	cam_rear_aux_default: cam-rear-aux-default-state {
 		mclk-pins {
-			pins = "gpio96";
+			pins = "gpio95";
 			function = "cam_mclk";
 			drive-strength = <2>;
 			bias-disable;
