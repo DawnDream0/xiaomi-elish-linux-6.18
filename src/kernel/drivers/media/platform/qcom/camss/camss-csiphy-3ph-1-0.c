@@ -1062,6 +1062,8 @@ static bool csiphy_is_gen2(u32 version)
 static struct csiphy_device *csiphy_dbg_dev;
 static bool csiphy_dbg_active;
 static int csiphy_settle_override = -1;
+static int csiphy_force_dphy = -1;
+static int csiphy_lane_mask_ovr = -1;
 static u32 csiphy_snap_c0, csiphy_snap_c5, csiphy_snap_c6, csiphy_snap_c7;
 static u32 csiphy_snap_l0, csiphy_snap_l1, csiphy_snap_l2;
 static u32 csiphy_snap_st0, csiphy_snap_st1;
@@ -1100,6 +1102,9 @@ static ssize_t csiphy_dbg_read(struct file *file, char __user *ubuf,
 				csiphy_snap_c6, csiphy_snap_c7, csiphy_snap_l0,
 				csiphy_snap_l1, csiphy_snap_l2, csiphy_snap_st0,
 				csiphy_snap_st1, csiphy_settle_override);
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "csiphy: force_dphy=%d lane_mask_ovr=%#x\n",
+				 csiphy_force_dphy, csiphy_lane_mask_ovr);
 	}
 	if (len > count)
 		len = count;
@@ -1122,6 +1127,12 @@ static ssize_t csiphy_dbg_write(struct file *file, const char __user *ubuf,
 	if (sscanf(kbuf, "settle %i", &v) == 1) {
 		csiphy_settle_override = v;
 		pr_info("camss-csiphy: settle_override=%d\n", v);
+	} else if (sscanf(kbuf, "dphy %i", &v) == 1) {
+		csiphy_force_dphy = v;
+		pr_info("camss-csiphy: force_dphy=%d\n", v);
+	} else if (sscanf(kbuf, "lanes %i", &v) == 1) {
+		csiphy_lane_mask_ovr = v;
+		pr_info("camss-csiphy: lane_mask_ovr=%#x\n", v);
 	}
 	return count;
 }
@@ -1222,10 +1233,22 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	u8 val;
 	int i;
 
-	if (csiphy->camss->res->version == CAMSS_8250 && c->num_data == 3) {
+	if (csiphy_lane_mask_ovr > 0 && c->num_data > 0 && c->num_data <= 4) {
+		int idx = 0;
+
+		for (i = 0; i < 4 && idx < c->num_data; i++)
+			if (csiphy_lane_mask_ovr & BIT(i))
+				c->data[idx++].pos = i;
+	}
+
+	if (csiphy->camss->res->version == CAMSS_8250 && c->num_data == 3 &&
+	    csiphy_force_dphy <= 0) {
 		csiphy_sm8250_cphy_enable(csiphy, cfg, link_freq);
 		return;
 	}
+	pr_info("camss-csiphy: D-PHY path num_data=%d pos=%d,%d,%d force_dphy=%d\n",
+		c->num_data, c->data[0].pos, c->num_data > 1 ? c->data[1].pos : -1,
+		c->num_data > 2 ? c->data[2].pos : -1, csiphy_force_dphy);
 
 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
 

@@ -275,7 +275,7 @@ static void __csid_configure_rx(struct csid_device *csid,
 
 	val = (lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
 	if (csid_lane_override >= 0)
-		val |= (csid_lane_override & 0xf) << CSI2_RX_CFG0_DL0_INPUT_SEL;
+		val |= (csid_lane_override & 0xffff) << CSI2_RX_CFG0_DL0_INPUT_SEL;
 	else
 		val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
 	val |= phy->csiphy_id << CSI2_RX_CFG0_PHY_NUM_SEL;
