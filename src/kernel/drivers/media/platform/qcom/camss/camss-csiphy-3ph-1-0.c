@@ -14,6 +14,9 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
 
 #define CSIPHY_3PH_LNn_CFG1(n)			(0x000 + 0x100 * (n))
 #define CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG	(BIT(7) | BIT(6))
@@ -859,6 +862,13 @@ static void csiphy_reset(struct csiphy_device *csiphy)
 {
 	struct csiphy_device_regs *regs = csiphy->regs;
 
+	writel_relaxed(0x0, csiphy->base +
+		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
+	usleep_range(5000, 6000);
+	writel_relaxed(0x0, csiphy->base +
+		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 6));
+	writel_relaxed(0x0, csiphy->base +
+		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
 	writel_relaxed(0x1, csiphy->base +
 		      CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
 	usleep_range(5000, 8000);
@@ -1049,6 +1059,88 @@ static bool csiphy_is_gen2(u32 version)
 	return ret;
 }
 
+static struct csiphy_device *csiphy_dbg_dev;
+static bool csiphy_dbg_active;
+static int csiphy_settle_override = -1;
+static u32 csiphy_snap_c0, csiphy_snap_c5, csiphy_snap_c6, csiphy_snap_c7;
+static u32 csiphy_snap_l0, csiphy_snap_l1, csiphy_snap_l2;
+static u32 csiphy_snap_st0, csiphy_snap_st1;
+
+static void csiphy_dbg_take_snap(struct csiphy_device *csiphy)
+{
+	struct csiphy_device_regs *r = csiphy->regs;
+
+	csiphy_snap_c0 = readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(r->offset, 0));
+	csiphy_snap_c5 = readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(r->offset, 5));
+	csiphy_snap_c6 = readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(r->offset, 6));
+	csiphy_snap_c7 = readl_relaxed(csiphy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(r->offset, 7));
+	csiphy_snap_l0 = readl_relaxed(csiphy->base + 0x0990);
+	csiphy_snap_l1 = readl_relaxed(csiphy->base + 0x0a90);
+	csiphy_snap_l2 = readl_relaxed(csiphy->base + 0x0b90);
+	csiphy_snap_st0 = readl_relaxed(csiphy->base + 0x010c);
+	csiphy_snap_st1 = readl_relaxed(csiphy->base + 0x030c);
+}
+
+static ssize_t csiphy_dbg_read(struct file *file, char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	char buf[300];
+	int len;
+
+	if (*ppos)
+		return 0;
+	if (!csiphy_dbg_dev) {
+		len = scnprintf(buf, sizeof(buf), "csiphy: no device\n");
+	} else {
+		if (csiphy_dbg_active)
+			csiphy_dbg_take_snap(csiphy_dbg_dev);
+		len = scnprintf(buf, sizeof(buf),
+				"csiphy: active=%d c0=%#x c5=%#x c6=%#x c7=%#x l0=%#x l1=%#x l2=%#x st0=%#x st1=%#x settle_ovr=%d\n",
+				csiphy_dbg_active, csiphy_snap_c0, csiphy_snap_c5,
+				csiphy_snap_c6, csiphy_snap_c7, csiphy_snap_l0,
+				csiphy_snap_l1, csiphy_snap_l2, csiphy_snap_st0,
+				csiphy_snap_st1, csiphy_settle_override);
+	}
+	if (len > count)
+		len = count;
+	if (copy_to_user(ubuf, buf, len))
+		return -EFAULT;
+	*ppos += len;
+	return len;
+}
+
+static ssize_t csiphy_dbg_write(struct file *file, const char __user *ubuf,
+				size_t count, loff_t *ppos)
+{
+	char kbuf[64];
+	int n = min_t(size_t, count, sizeof(kbuf) - 1);
+	int v;
+
+	if (copy_from_user(kbuf, ubuf, n))
+		return -EFAULT;
+	kbuf[n] = '\0';
+	if (sscanf(kbuf, "settle %i", &v) == 1) {
+		csiphy_settle_override = v;
+		pr_info("camss-csiphy: settle_override=%d\n", v);
+	}
+	return count;
+}
+
+static const struct proc_ops csiphy_dbg_fops = {
+	.proc_read = csiphy_dbg_read,
+	.proc_write = csiphy_dbg_write,
+};
+
+static void csiphy_dbg_proc_init(void)
+{
+	static bool inited;
+
+	if (inited)
+		return;
+	inited = true;
+	proc_create("csiphy_dbg", 0666, NULL, &csiphy_dbg_fops);
+}
+
 static void csiphy_sm8250_cphy_enable(struct csiphy_device *csiphy,
 				      struct csiphy_config *cfg,
 				      s64 link_freq)
@@ -1057,6 +1149,12 @@ static void csiphy_sm8250_cphy_enable(struct csiphy_device *csiphy,
 	struct csiphy_device_regs *regs = csiphy->regs;
 	u8 settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
 	u32 lane_mask = 0, lane_enable = 0;
+
+	if (csiphy_settle_override >= 0)
+		settle_cnt = csiphy_settle_override & 0xff;
+	csiphy_dbg_dev = csiphy;
+	csiphy_dbg_active = true;
+	csiphy_dbg_proc_init();
 	int i, j;
 
 	for (i = 0; i < c->num_data; i++)
@@ -1110,6 +1208,8 @@ static void csiphy_sm8250_cphy_enable(struct csiphy_device *csiphy,
 	for (i = 11; i < 22; i++)
 		writel_relaxed(0, csiphy->base +
 			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, i));
+	wmb();
+	csiphy_dbg_take_snap(csiphy);
 }
 
 static void csiphy_lanes_enable(struct csiphy_device *csiphy,
@@ -1165,6 +1265,8 @@ static void csiphy_lanes_disable(struct csiphy_device *csiphy,
 {
 	struct csiphy_device_regs *regs = csiphy->regs;
 
+	if (csiphy == csiphy_dbg_dev)
+		csiphy_dbg_active = false;
 	writel_relaxed(0, csiphy->base +
 			  CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 5));
 

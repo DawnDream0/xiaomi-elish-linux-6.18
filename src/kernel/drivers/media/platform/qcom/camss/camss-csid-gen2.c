@@ -11,6 +11,8 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/of.h>
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
 
 #include "camss-csid.h"
 #include "camss-csid-gen2.h"
@@ -171,6 +173,95 @@
 #define		TPG_COLOR_BOX_CFG_MODE		0
 #define		TPG_COLOR_BOX_PATTERN_SEL	2
 
+static struct csid_device *csid_dbg_dev;
+static bool csid_dbg_active;
+static int csid_lane_override = -1;
+static int csid_phytype_override = -1;
+static unsigned int csid_log_count;
+static u32 csid_last_rx_status;
+static u32 csid_snap_top, csid_snap_rx, csid_snap_cfg0, csid_snap_cfg1, csid_snap_rdi0;
+
+static ssize_t csid_dbg_read(struct file *file, char __user *ubuf,
+			     size_t count, loff_t *ppos)
+{
+	char buf[320];
+	int len;
+
+	if (*ppos)
+		return 0;
+
+	if (!csid_dbg_dev) {
+		len = scnprintf(buf, sizeof(buf), "csid: no device\n");
+	} else {
+		if (csid_dbg_active) {
+			csid_snap_top = readl_relaxed(csid_dbg_dev->base + CSID_TOP_IRQ_STATUS);
+			csid_snap_rx = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RX_IRQ_STATUS);
+			csid_snap_cfg0 = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RX_CFG0);
+			csid_snap_cfg1 = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RX_CFG1);
+			csid_snap_rdi0 = readl_relaxed(csid_dbg_dev->base + CSID_CSI2_RDIN_IRQ_STATUS(0));
+			csid_last_rx_status = csid_snap_rx;
+		}
+		len = scnprintf(buf, sizeof(buf),
+				"csid: active=%d top=%#x rx=%#x last_rx=%#x cfg0=%#x cfg1=%#x rdi0=%#x lane_ovr=%d phytype_ovr=%d logs=%u\n",
+				csid_dbg_active, csid_snap_top, csid_snap_rx,
+				csid_last_rx_status, csid_snap_cfg0, csid_snap_cfg1,
+				csid_snap_rdi0, csid_lane_override,
+				csid_phytype_override, csid_log_count);
+	}
+
+	if (len > count)
+		len = count;
+	if (copy_to_user(ubuf, buf, len))
+		return -EFAULT;
+	*ppos += len;
+	return len;
+}
+
+static ssize_t csid_dbg_write(struct file *file, const char __user *ubuf,
+			      size_t count, loff_t *ppos)
+{
+	char kbuf[64];
+	int n = min_t(size_t, count, sizeof(kbuf) - 1);
+	int v;
+	unsigned int addr, val;
+
+	if (copy_from_user(kbuf, ubuf, n))
+		return -EFAULT;
+	kbuf[n] = '\0';
+
+	if (sscanf(kbuf, "lane %i", &v) == 1) {
+		csid_lane_override = v;
+		pr_info("camss-csid: lane_override=%d\n", v);
+	} else if (sscanf(kbuf, "phy %i", &v) == 1) {
+		csid_phytype_override = v;
+		pr_info("camss-csid: phytype_override=%d\n", v);
+	} else if (sscanf(kbuf, "w %x %x", &addr, &val) == 2) {
+		if (csid_dbg_dev && csid_dbg_active &&
+		    (addr == 0x100 || addr == 0x104)) {
+			writel_relaxed(val, csid_dbg_dev->base + addr);
+			pr_info("camss-csid: live write %#x=%#x\n", addr, val);
+		}
+	} else if (sscanf(kbuf, "clrlog %i", &v) == 1) {
+		csid_log_count = 0;
+	}
+	return count;
+}
+
+static const struct proc_ops csid_dbg_fops = {
+	.proc_read = csid_dbg_read,
+	.proc_write = csid_dbg_write,
+};
+
+static void csid_dbg_proc_init(void)
+{
+	static bool inited;
+
+	if (inited)
+		return;
+	inited = true;
+	proc_create("csid_dbg", 0666, NULL, &csid_dbg_fops);
+}
+
 static void __csid_configure_rx(struct csid_device *csid,
 				struct csid_phy_config *phy, int vc)
 {
@@ -181,20 +272,40 @@ static void __csid_configure_rx(struct csid_device *csid,
 		lane_cnt = 4;
 
 	val = (lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
-	val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
+	if (csid_lane_override >= 0)
+		val |= (csid_lane_override & 0xf) << CSI2_RX_CFG0_DL0_INPUT_SEL;
+	else
+		val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
 	val |= phy->csiphy_id << CSI2_RX_CFG0_PHY_NUM_SEL;
 	/* enuma: 3-lane C-PHY sensor on csiphy1 needs the 3-phase decoder. */
-	if (lane_cnt == 3)
-		val |= 1 << CSI2_RX_CFG0_PHY_TYPE_SEL;
+	if (lane_cnt == 3) {
+		int phytype = csid_phytype_override >= 0 ?
+			csid_phytype_override : 1;
+
+		csid_dbg_dev = csid;
+		csid_dbg_active = true;
+		csid_dbg_proc_init();
+		if (phytype)
+			val |= 1 << CSI2_RX_CFG0_PHY_TYPE_SEL;
+	}
 	pr_info("camss-csid: RX_CFG0 val=%#x lane_cnt=%u lane_assign=%#x csiphy_id=%u\n",
 		val, lane_cnt, phy->lane_assign, phy->csiphy_id);
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_CFG0);
+	if (lane_cnt == 3)
+		writel_relaxed(0x07fff800, csid->base + CSID_CSI2_RX_IRQ_MASK);
 
 	val = 1 << CSI2_RX_CFG1_PACKET_ECC_CORRECTION_EN;
 	if (vc > 3)
 		val |= 1 << CSI2_RX_CFG1_VC_MODE;
 	val |= 1 << CSI2_RX_CFG1_MISR_EN;
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_CFG1);
+	if (lane_cnt == 3) {
+		csid_snap_top = readl_relaxed(csid->base + CSID_TOP_IRQ_STATUS);
+		csid_snap_rx = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
+		csid_snap_cfg0 = readl_relaxed(csid->base + CSID_CSI2_RX_CFG0);
+		csid_snap_cfg1 = readl_relaxed(csid->base + CSID_CSI2_RX_CFG1);
+		csid_snap_rdi0 = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(0));
+	}
 }
 
 static void __csid_ctrl_rdi(struct csid_device *csid, int enable, u8 rdi)
@@ -331,6 +442,9 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
 	u8 i;
+
+	if (csid == csid_dbg_dev && !enable)
+		csid_dbg_active = false;
 	/* Loop through all enabled VCs and configure stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
@@ -370,6 +484,14 @@ static irqreturn_t csid_isr(int irq, void *dev)
 	reset_done = val & BIT(TOP_IRQ_STATUS_RESET_DONE);
 
 	val = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
+	if (val && csid == csid_dbg_dev) {
+		csid_snap_rx = val;
+		csid_last_rx_status = val;
+		if (csid_log_count < 30) {
+			csid_log_count++;
+			pr_info("camss-csid: RX_IRQ status=%#x\n", val);
+		}
+	}
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
 
 	/* Read and clear IRQ status for each enabled RDI channel */

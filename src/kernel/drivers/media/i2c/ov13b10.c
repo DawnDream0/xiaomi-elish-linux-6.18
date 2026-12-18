@@ -1313,7 +1313,11 @@ err_clk:
 static int ov50c40_start_streaming(struct ov50c40 *ov13b)
 {
 	const struct ov50c40_reg_list *reg_list;
-	int ret, link_freq_index;
+	int ret, link_freq_index, i;
+	static const u16 dbg_regs[] = {
+		0x0100, 0x0102, 0x4800, 0x480e, 0x4860, 0x4861, 0x4862,
+		0x3808, 0x380e, 0x380f,
+	};
 
 	ret = ov50c40_identify_module(ov13b);
 	if (ret)
@@ -1350,9 +1354,19 @@ static int ov50c40_start_streaming(struct ov50c40 *ov13b)
 	if (ret)
 		return ret;
 
-	return ov50c40_write_reg(ov13b, OV50C40_REG_MODE_SELECT,
+	ret = ov50c40_write_reg(ov13b, OV50C40_REG_MODE_SELECT,
 				 OV50C40_REG_VALUE_08BIT,
 				 OV50C40_MODE_STREAMING);
+	if (!ret) {
+		for (i = 0; i < ARRAY_SIZE(dbg_regs); i++) {
+			u32 v = 0;
+
+			if (!ov50c40_read_reg(ov13b, dbg_regs[i], 1, &v))
+				dev_info(ov13b->dev, "ov50c40 readback %#06x=%#x\n",
+					 dbg_regs[i], v);
+		}
+	}
+	return ret;
 }
 
 /* Stop streaming */

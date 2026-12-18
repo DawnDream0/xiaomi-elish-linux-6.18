@@ -35,7 +35,7 @@
 	 * enuma 触控固件：打包时从 enuma 官方包提取 NT36523 固件，
 	 * 放到 /lib/firmware/novatek/nt36523-enuma.bin。
 	 */
-	firmware-name = "novatek/nt36523-enuma.bin";
+	firmware-name = "novatek/nt36523.bin";
 	status = "okay";
 };
 
