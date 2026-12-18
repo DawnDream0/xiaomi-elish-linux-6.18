@@ -186,7 +186,7 @@ static u32 csid_snap_top, csid_snap_rx, csid_snap_cfg0, csid_snap_cfg1, csid_sna
 static ssize_t csid_dbg_read(struct file *file, char __user *ubuf,
 			     size_t count, loff_t *ppos)
 {
-	char buf[320];
+	char buf[520];
 	int len;
 
 	if (*ppos)
@@ -216,6 +216,22 @@ static ssize_t csid_dbg_read(struct file *file, char __user *ubuf,
 				csid_isr_or, csid_isr_cnt,
 				readl_relaxed(csid->base + CSID_RDI_CFG0(0)),
 				csid->phy.en_vc);
+		{
+			u32 lp0_ = readl_relaxed(csid->base + 0x130);
+			u32 lp1_ = readl_relaxed(csid->base + 0x134);
+			u32 lpf_ = readl_relaxed(csid->base + 0x138);
+			u32 sp0_ = readl_relaxed(csid->base + 0x128);
+			u32 cph_ = readl_relaxed(csid->base + 0x13c);
+
+			len += scnprintf(buf + len, sizeof(buf) - len,
+				"csid: lp0=%#x lp1=%#x lpf=%#x sp0=%#x cph=%#x spvc=%u spdt=%#x cphvc=%u cphdt=%#x\n",
+				lp0_, lp1_, lpf_, sp0_, cph_,
+				sp0_ >> 22, (sp0_ >> 16) & 0x1f,
+				cph_ >> 22, (cph_ >> 16) & 0x1f);
+			len += scnprintf(buf + len, sizeof(buf) - len,
+				"csid: pktvc=%u pktdt=%#x pktwc=%u\n",
+				lp0_ >> 22, (lp0_ >> 16) & 0x3f, lp0_ & 0xffff);
+		}
 	}
 
 	if (len > count)
